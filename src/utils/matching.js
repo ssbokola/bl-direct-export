@@ -47,7 +47,9 @@ function removeAccents(str) {
 function normalizeUnits(str) {
   return str
     .replace(/(\d+)\s*(MG|G|ML|MCG|UI|%)/gi, (_, num, unit) => `${num}${unit.toUpperCase()}`)
-    .replace(/B\s*\/\s*(\d+)/gi, 'BT$1')
+    // "B/30" comme "BT/30" : non reconnu, « THYROZOL 20MG CPR BT/30 » perdait son
+    // conditionnement et se retrouvait à égalité avec le dosage 10MG.
+    .replace(/BT?\s*\/\s*(\d+)/gi, 'BT$1')
     .replace(/BT\s*(\d+)/gi, 'BT$1')
     .replace(/FL\s*(\d+)\s*ML/gi, 'FL$1ML')
     .replace(/(\d+)\s*ML/gi, '$1ML')

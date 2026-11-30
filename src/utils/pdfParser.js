@@ -6,9 +6,10 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl
 /**
  * Parse a Direct Export delivery note PDF.
  *
- * Strategy: find all CIP code items (3400xxxxxxxxx) in the PDF,
- * then for each CIP, collect text items on the SAME Y line (tight tolerance)
- * to the RIGHT of the CIP. This avoids merging different product lines.
+ * Strategy: read the product table column by column (see parseProductTable).
+ * Only when no table header is found (another, older layout) fall back to the
+ * CIP anchor search: find all CIP code items, then for each one collect the
+ * text items on the SAME Y line (tight tolerance) to its RIGHT.
  */
 export async function parseBLPdf(file) {
   const arrayBuffer = await file.arrayBuffer()
@@ -25,6 +26,7 @@ export async function parseBLPdf(file) {
         str: item.str.trim(),
         x: Math.round(item.transform[4]),
         y: Math.round(item.transform[5]),
+        w: Math.round(item.width || 0),
         page: i,
       })
     }
@@ -45,6 +47,22 @@ export async function parseBLPdf(file) {
   const headerCosts = parseHeaderCosts(fullText)
   const supplierNameGuess = guessSupplierName(textLines)
 
+  const tableProducts = parseProductTable(allItems)
+  if (tableProducts) {
+    console.log(`🔍 PDF Debug: ${tableProducts.length} products read from the table`)
+    return {
+      invoiceNumber,
+      orderNumber,
+      blNumber,
+      products: tableProducts,
+      headerCosts,
+      supplierNameGuess,
+      // « Valeur marchandises » imprimée : pré-remplit le contrôle du total à
+      // l'import, qui signale alors toute ligne manquée ou mal lue.
+      printedTotalHt: extractGoodsValue(allItems),
+    }
+  }
+
   // Find all CIP/EAN anchor items (CIP13 3400xxx, EAN13, EAN12, or any 7-13 digit barcode)
   // Strategy: first look for single items, then try merging adjacent numeric items
   const headerNumbers = new Set([invoiceNumber, orderNumber, blNumber].filter(Boolean))
@@ -52,7 +70,7 @@ export async function parseBLPdf(file) {
   const isCipCandidate = (clean) => /^\d{7,13}$/.test(clean)
   const isHeaderLine = (it) => {
     const nearbyLabels = allItems.filter(other =>
-      Math.abs(other.y - it.y) <= 3 && other !== it
+      other.page === it.page && Math.abs(other.y - it.y) <= 3 && other !== it
     )
     return nearbyLabels.some(n =>
       /facture|commande|client|échéance|colis|poids|Total\s+G/i.test(n.str)
@@ -118,6 +136,182 @@ export async function parseBLPdf(file) {
   console.log(`🔍 PDF Debug: ${products.length} products extracted`)
 
   return { invoiceNumber, orderNumber, blNumber, products, headerCosts, supplierNameGuess }
+}
+
+/* ------------------------------------------------------------------ *
+ * Tableau des produits, lu par colonnes :
+ *   CIP | Désignation | Etat | Qté Comm | Qté Livré | Prix U. € | Total € | Total CFA
+ * Chaque valeur est rattachée à sa colonne par sa position sur la page — le
+ * texte n'a plus à être "nettoyé" avant de retrouver les nombres. L'ancienne
+ * lecture ligne de texte par ligne de texte ignorait en silence des lignes
+ * livrées (12 sur 68 sur trois vraies factures) : un mot de l'en-tête de la
+ * page 1 (« colis », « client »…) à la même hauteur, une mention « (N° » coupée
+ * en fin de ligne qui effaçait quantités et prix, ou un code à 7 ou 14 chiffres.
+ * ------------------------------------------------------------------ */
+
+const centerX = (it) => it.x + it.w / 2
+const AMOUNT_RE = /^\d{1,3}(?: ?\d{3})*[,.]\d{2,4}$/
+const QTY_RE = /^\d{1,4}$/
+// Écart maximal entre le centre d'une valeur et celui de son en-tête.
+const COLUMN_TOLERANCE = 22
+
+/** Positions des colonnes d'une page, ou null si elle n'a pas l'en-tête. */
+function findTableColumns(pageItems) {
+  const header = (re) => pageItems.find((it) => re.test(it.str))
+  const livre = header(/^Livr[ée]$/i)
+  const pu = header(/^Prix\s*U\.?/i)
+  if (!livre || !pu) return null
+  const comm = header(/^Comm$/i)
+  const total = header(/^Total$/i)
+  const cfa = header(/^Total\s+CFA$/i)
+  const etat = header(/^Etat$/i)
+  const cip = header(/^CIP$/i)
+  const numeric = { livre: centerX(livre), pu: centerX(pu) }
+  if (comm) numeric.comm = centerX(comm)
+  if (total) numeric.total = centerX(total)
+  if (cfa) numeric.cfa = centerX(cfa)
+  const codeHeader = cip || { x: 45, w: 15 }
+  return {
+    headerY: pu.y,
+    numeric,
+    // La colonne des codes est calée à gauche de son en-tête, la désignation
+    // commence juste après. Tout ce qui est plus à gauche n'est pas du tableau
+    // (sur les factures de 2018, adresse et mentions légales y occupent la page).
+    codeMinX: codeHeader.x - 45,
+    codeMaxX: codeHeader.x + codeHeader.w + 12,
+    designationMaxX: (etat ? etat.x : livre.x - 60) - 15,
+  }
+}
+
+function groupRows(items, tolerance = 2) {
+  const rows = []
+  for (const it of [...items].sort((a, b) => b.y - a.y)) {
+    const row = rows[rows.length - 1]
+    if (row && Math.abs(row.y - it.y) <= tolerance) row.items.push(it)
+    else rows.push({ y: it.y, items: [it] })
+  }
+  for (const row of rows) row.items.sort((a, b) => a.x - b.x)
+  return rows
+}
+
+function nearestColumn(it, numeric) {
+  let best = null
+  for (const [name, x] of Object.entries(numeric)) {
+    const distance = Math.abs(centerX(it) - x)
+    if (distance <= COLUMN_TOLERANCE && (!best || distance < best.distance)) best = { name, distance }
+  }
+  return best?.name ?? null
+}
+
+function cleanTableDesignation(text) {
+  return text
+    // Tout ce qui suit est le lot, la péremption ou le code douanier.
+    .replace(/\(\s*(?:N[°o]|SH\b).*$/i, '')
+    .replace(/\bN[°o]\s*Lot\b.*$/i, '')
+    .replace(/\(F\)/gi, '')
+    .replace(/\b(RELIQ|MLABO|NSFPL|Quota|voir\s+gen\.?)\b/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/^[\s.,|_]+/, '')
+    .replace(/[\s*(—_-]+$/, '')
+    .trim()
+}
+
+/**
+ * Lignes livrées (quantité livrée > 0) du tableau, ou null si aucune page ne
+ * porte l'en-tête attendu. Une page sans en-tête qui suit une page avec
+ * en-tête garde les mêmes colonnes. Exportée pour les tests.
+ */
+export function parseProductTable(allItems) {
+  const pageNumbers = [...new Set(allItems.map((it) => it.page))].sort((a, b) => a - b)
+  const products = []
+  let columns = null
+  let found = false
+
+  for (const page of pageNumbers) {
+    const pageItems = allItems.filter((it) => it.page === page)
+    const own = findTableColumns(pageItems)
+    if (own) { columns = own; found = true }
+    if (!columns) continue
+    const body = pageItems.filter((it) => it.x >= columns.codeMinX && (!own || it.y < own.headerY - 2))
+
+    for (const row of groupRows(body)) {
+      const cells = {}
+      for (const it of row.items) {
+        if (it.x < columns.designationMaxX) continue
+        const column = nearestColumn(it, columns.numeric)
+        if (column) cells[column] = cells[column] ? `${cells[column]} ${it.str}` : it.str
+      }
+      if (!QTY_RE.test(cells.livre || '') || !AMOUNT_RE.test(cells.pu || '')) continue
+      const qtyDelivered = parseInt(cells.livre, 10)
+      if (qtyDelivered <= 0) continue
+
+      const code = row.items.filter((it) => it.x < columns.codeMaxX).map((it) => it.str).join('').replace(/\s/g, '')
+      const designationText = row.items
+        .filter((it) => it.x >= columns.codeMaxX && it.x < columns.designationMaxX)
+        .map((it) => it.str)
+        .join(' ')
+      const designation = cleanTableDesignation(designationText)
+      if (!code && !designation) continue
+
+      const priceEur = Math.round(parseEurNum(cells.pu) * 10000) / 10000
+      const printedTotal = AMOUNT_RE.test(cells.total || '') ? parseEurNum(cells.total.replace(/ /g, '')) : null
+      const computed = Math.round(qtyDelivered * priceEur * 100) / 100
+      // Quantité × prix doit redonner le total imprimé : sinon la ligne est signalée.
+      const consistent = printedTotal !== null && Math.abs(printedTotal - computed) <= 0.02
+
+      const rowText = row.items.map((it) => it.str).join(' ')
+      const status = (rowText.match(/(RELIQ|MLABO|NSFPL|Quota|voir\s+gen)/i) || [])[1]
+
+      products.push({
+        // Sans code lisible : préfixe "OCR-", jamais mémorisé (voir rememberMatch).
+        cip: code || `OCR-${page}-${row.y}`,
+        designation: designation || code,
+        rawDesignation: designation || code,
+        etat: !consistent ? 'A VERIFIER' : status ? status.toUpperCase().replace(/VOIR\s+GEN/, 'VOIR GEN.') : 'OK',
+        qtyOrdered: QTY_RE.test(cells.comm || '') ? parseInt(cells.comm, 10) || qtyDelivered : qtyDelivered,
+        qtyDelivered,
+        priceEur,
+        totalEur: printedTotal ?? computed,
+        totalCfa: parseInt((cells.cfa || '').replace(/\D/g, ''), 10) || 0,
+        hasPrintedTotal: printedTotal !== null,
+      })
+    }
+  }
+
+  if (!found) return null
+
+  // À un saut de page, Direct Export imprime parfois la dernière ligne deux
+  // fois : en bas de page sans son total, puis complète en haut de la suivante.
+  // La copie sans total est écartée (une ligne sans total et sans jumelle est
+  // gardée, signalée « à vérifier »).
+  const sameLine = (a, b) => a.cip === b.cip && a.qtyDelivered === b.qtyDelivered && a.priceEur === b.priceEur
+  return products
+    .filter((p) => p.hasPrintedTotal || !products.some((q) => q.hasPrintedTotal && sameLine(p, q)))
+    .map((p) => {
+      const line = { ...p }
+      delete line.hasPrintedTotal
+      return line
+    })
+}
+
+/** « Valeur marchandises » imprimée (à défaut « Total Général »), ou null. */
+function extractGoodsValue(allItems) {
+  for (const label of [/Valeur\s+marchandises/i, /Total\s+G[ée]n[ée]ral/i]) {
+    const anchor = allItems.find((it) => label.test(it.str))
+    if (!anchor) continue
+    const right = allItems
+      .filter((it) => it.page === anchor.page && Math.abs(it.y - anchor.y) <= 3 && it.x > anchor.x)
+      .sort((a, b) => a.x - b.x)
+    // Le montant va jusqu'au premier « € » (milliers parfois séparés en 2 morceaux).
+    let text = anchor.str.replace(label, '')
+    for (const it of right) {
+      if (text.includes('€')) break
+      text += it.str
+    }
+    const m = text.split('€')[0].replace(/\s/g, '').match(/(\d+[,.]\d{2})$/)
+    if (m) return parseEurNum(m[1])
+  }
+  return null
 }
 
 /**
