@@ -329,11 +329,18 @@ Recherche "dernier prix connu" partagée sur l'accueil (§7). Découverte que le
 
 Les prix unitaires gardent 4 décimales à la lecture (les deux parseurs PDF arrondissaient à 3 ; l'OCR gardait déjà 4), s'affichent à 4 (`fmtEurUnit`, `blConstants.js` — Matching, décisions, lignes exclues, import) et se saisissent à 4 (`step="0.0001"` : à 0,01 le navigateur refusait l'ajout manuel d'un « 5,1234 »). Les **montants** (total de ligne, Montant BL) restent au centime, et l'export Médiciel reste en FCFA arrondis au franc. Direct Export imprime 2 décimales, Officine France 4. Non-régression vérifiée : sortie du parseur Direct Export identique sur 3 vraies factures.
 
+### 30/11/2026 — Direct Export : lecture du tableau par colonnes ; dosages dans l'appariement (`538e4c1` puis ce lot)
+
+- **Défaut corrigé** : l'ancienne lecture ignorait en silence des lignes livrées (12 sur 68 sur les factures 2261188, 2261189, 2261948), lisait Ozempic « 1 × 2,00 » au lieu de « 2 × 114,00 », comptait une ligne non livrée et doublait 6 lignes de la 2261949. Causes : un mot d'en-tête de la page 1 à la même hauteur qu'une ligne (filtre sans numéro de page), `(N°` coupé en fin de ligne qui effaçait quantités et prix, codes à 7 ou 14 chiffres refusés.
+- **`parseProductTable`** (`pdfParser.js`) rattache chaque valeur à sa colonne par sa position (en-têtes `Livré`, `Prix U.`…), découpe les feuilles à deux tableaux (2018), écarte la copie sans total réimprimée en bas de page, signale `A VERIFIER` toute ligne où qté × PU ≠ total. L'ancien repérage par CIP ne sert plus qu'en repli (aucun en-tête de tableau). La « Valeur marchandises » imprimée (`extractGoodsValue`) pré-remplit le contrôle du total à l'import. **Référence de test** : sur 7 vraies factures (2018 et 2026) la somme des lignes lues égale la valeur imprimée ; une relecture à la main des 120 lignes concorde.
+- **Appariement** (`matching.js`) : un candidat Médiciel dont le dosage ou le volume contredit le BL (même unité, aucune valeur commune) recule au classement et ne peut plus être « Auto ». Sur 201 libellés réels, mêmes nombres d'auto / à vérifier / sans correspondance, 6 mauvais dosages ou volumes corrigés.
+- Piste ouverte (non traitée) : le rapprochement BC ↔ BL (`matchOrderToDelivery`) peut associer deux produits sur les seuls mots de conditionnement, et n'a pas la garde de dosage.
+
 ---
 
 ## 13. Limitations connues
 
-- **⚠️ OUVERT — le parseur Direct Export (`pdfParser.js`) ignore des lignes livrées, sans rien signaler** (constaté le 30/11/2026 sur les factures 2261188, 2261189, 2261948 : la somme des lignes lues est inférieure à la « Valeur marchandises » imprimée de 115,97 €, 21,17 € et 99,07 € ; 12 lignes livrées non reprises, dont un code à 14 chiffres, un code à 7 chiffres et des CIP à 13 chiffres ordinaires ; sur 2261948 les lignes manquantes totalisent 103,07 €, donc au moins une ligne lue est aussi fausse). Cause non diagnostiquée. Parade : saisir le « Total facture » à l'import et exiger un écart nul. Référence de test : les lignes livrées imprimées (qté livrée × PU = total) somment exactement à la « Valeur marchandises ».
+- **Direct Export : désignation sur 2-3 lignes coupée à la première** (comme avant) ; le contrôle du total reste le filet : écart non nul = ligne manquée ou mal lue.
 - **`Etablissement` codé en dur à `'YOP'`** dans `csvGenerator.js` — l'app ne gère qu'une seule officine pour l'instant.
 - **Pas d'authentification** — `match_memory` et `bl_lines` acceptent l'écriture de quiconque possède la clé publique. Accepté pour un outil d'équipe interne à faible usage (§9) ; premier chantier à rouvrir si ça change.
 - **`writeBlFacts()` best-effort silencieux** — un export terminé pendant que Supabase est injoignable (pause, coupure réseau) perd ses faits de rupture/prix sans aucune alerte (§10). Pas de file d'attente locale de retry aujourd'hui.

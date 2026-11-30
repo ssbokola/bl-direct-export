@@ -47,9 +47,7 @@ function removeAccents(str) {
 function normalizeUnits(str) {
   return str
     .replace(/(\d+)\s*(MG|G|ML|MCG|UI|%)/gi, (_, num, unit) => `${num}${unit.toUpperCase()}`)
-    // "B/30" comme "BT/30" : non reconnu, « THYROZOL 20MG CPR BT/30 » perdait son
-    // conditionnement et se retrouvait à égalité avec le dosage 10MG.
-    .replace(/BT?\s*\/\s*(\d+)/gi, 'BT$1')
+    .replace(/B\s*\/\s*(\d+)/gi, 'BT$1')
     .replace(/BT\s*(\d+)/gi, 'BT$1')
     .replace(/FL\s*(\d+)\s*ML/gi, 'FL$1ML')
     .replace(/(\d+)\s*ML/gi, '$1ML')
@@ -197,6 +195,7 @@ export function autoMatch(blProducts, medicielProducts, matchMemory = {}) {
   const normalizedInternals = medicielProducts.map(p => ({
     product: p,
     normalized: normalizeLabel(p.produit),
+    strengths: strengths(p.produit),
   }))
   const byCode = new Map(medicielProducts.map(p => [String(p.code), p]))
 
@@ -232,9 +231,37 @@ function dciMatch(a, b) {
   return Boolean(a && b && (a.startsWith(b) || b.startsWith(a)))
 }
 
+/**
+ * Dosages et volumes écrits dans un libellé, par unité : « 10MG/ML FL/250 ML »
+ * → MG {10}, ML {250}. Lus sur le libellé brut : la normalisation fusionne les
+ * décimales ("0,5" → "0 5") et ne reconnaît pas "FL/250ML".
+ */
+function strengths(label) {
+  const found = new Map()
+  const text = removeAccents(String(label).toUpperCase())
+  for (const [, number, unit] of text.matchAll(/(\d+(?:[.,]\d+)?)\s*(MCG|MG|ML|UI|G|%)(?![A-Z])/g)) {
+    if (!found.has(unit)) found.set(unit, new Set())
+    found.get(unit).add(parseFloat(number.replace(',', '.')))
+  }
+  return found
+}
+
+/** Vrai quand les deux libellés chiffrent une même unité sans aucune valeur commune. */
+function strengthConflict(a, b) {
+  for (const [unit, values] of a) {
+    const other = b.get(unit)
+    if (other && ![...values].some(v => other.has(v))) return true
+  }
+  return false
+}
+
+// Recul au classement d'un candidat dont le dosage ou le volume contredit le BL.
+const CONFLICT_PENALTY = 0.15
+
 function matchOne(blProduct, normalizedInternals) {
   const supplierNorm = normalizeLabel(blProduct.designation)
   const dciToken = getDciToken(supplierNorm)
+  const supplierStrengths = strengths(blProduct.designation)
 
   const scored = normalizedInternals
     .map(internal => {
@@ -244,6 +271,7 @@ function matchOne(blProduct, normalizedInternals) {
 
       return {
         product: internal.product,
+        strengths: internal.strengths,
         score,
         dciMatches,
       }
@@ -251,7 +279,9 @@ function matchOne(blProduct, normalizedInternals) {
     // Only keep candidates where DCI (drug name) matches
     .filter(c => c.dciMatches)
     .filter(c => c.score > 0.05)
-    .sort((a, b) => b.score - a.score)
+    .map(c => ({ ...c, conflict: strengthConflict(supplierStrengths, c.strengths) }))
+    // Un « 10MG » ne passe plus devant le « 20MG » du BL à score égal ou proche.
+    .sort((a, b) => (b.score - (b.conflict ? CONFLICT_PENALTY : 0)) - (a.score - (a.conflict ? CONFLICT_PENALTY : 0)))
     .slice(0, 10)
 
   const bestScore = scored.length > 0 ? scored[0].score : 0
@@ -261,7 +291,9 @@ function matchOne(blProduct, normalizedInternals) {
   let status
   let match = null
 
-  if (bestScore >= 0.6) {
+  // Jamais "auto" (donc jamais acceptable en bloc) sur un dosage ou un volume
+  // qui contredit celui du BL : la ligne passe en « À vérifier ».
+  if (bestScore >= 0.6 && !scored[0].conflict) {
     status = 'auto'
     match = scored[0].product
   } else if (bestScore >= 0.3 || bestDciMatch) {

@@ -33,13 +33,13 @@ function formatSize(bytes) {
  * score de confiance OCR par ligne : ocrEngine.js n'en calcule pas
  * aujourd'hui (voir blConstants.js), l'inventer ici serait mentir. */
 function signalement(p) {
-  if (p.qtyOrdered !== p.qtyDelivered) {
-    return { text: `Livré ${p.qtyDelivered} sur ${p.qtyOrdered} commandés`, tone: 'var(--color-warn)' }
-  }
-  if (p.etat === 'A VERIFIER') {
-    return { text: 'Lecture incertaine — à vérifier', tone: 'var(--color-warn)' }
-  }
-  return null
+  // Les deux motifs se cumulent : une livraison partielle ne doit pas masquer
+  // « Lecture incertaine » (en premier, la colonne pouvant tronquer la fin).
+  const motifs = [
+    p.etat === 'A VERIFIER' && 'Lecture incertaine — à vérifier',
+    p.qtyOrdered !== p.qtyDelivered && `Livré ${p.qtyDelivered} sur ${p.qtyOrdered} commandés`,
+  ].filter(Boolean)
+  return motifs.length ? { text: motifs.join(' · '), tone: 'var(--color-warn)' } : null
 }
 
 // `onFiles` (+ `multiple`) : la carte accepte plusieurs fichiers d'un coup (les
@@ -813,7 +813,7 @@ function BlDocumentCard({ doc, index, total, source, medicielProducts, onUpdate,
                     <div className="num" style={{ textAlign: 'right', color: 'var(--color-neutral-300)' }}>
                       {fmtEur2(p.qtyDelivered * p.priceEur)}
                     </div>
-                    <div className="ell" style={{ fontSize: 11.5, color: signal ? signal.tone : 'var(--color-neutral-600)' }}>
+                    <div className="ell" title={signal?.text} style={{ fontSize: 11.5, color: signal ? signal.tone : 'var(--color-neutral-600)' }}>
                       {signal ? signal.text : '—'}
                     </div>
                     <div>

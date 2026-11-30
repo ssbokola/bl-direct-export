@@ -205,8 +205,9 @@ function nearestColumn(it, numeric) {
 
 function cleanTableDesignation(text) {
   return text
-    // Tout ce qui suit est le lot, la péremption ou le code douanier.
-    .replace(/\(\s*(?:N[°o]|SH\b).*$/i, '')
+    // Tout ce qui suit est le lot, la péremption ou le code douanier. « N° » ou
+    // « No » entier : « (NOURRISSON) » ou « (NOISETTE) » font partie du nom.
+    .replace(/\(\s*(?:N\s*°|No\b|SH\b).*$/i, '')
     .replace(/\bN[°o]\s*Lot\b.*$/i, '')
     .replace(/\(F\)/gi, '')
     .replace(/\b(RELIQ|MLABO|NSFPL|Quota|voir\s+gen\.?)\b/gi, ' ')
@@ -222,13 +223,11 @@ function cleanTableDesignation(text) {
  * en-tête garde les mêmes colonnes. Exportée pour les tests.
  */
 export function parseProductTable(allItems) {
-  const pageNumbers = [...new Set(allItems.map((it) => it.page))].sort((a, b) => a - b)
   const products = []
   let columns = null
   let found = false
 
-  for (const page of pageNumbers) {
-    const pageItems = allItems.filter((it) => it.page === page)
+  for (const [page, pageItems] of logicalPages(allItems).entries()) {
     const own = findTableColumns(pageItems)
     if (own) { columns = own; found = true }
     if (!columns) continue
@@ -264,7 +263,7 @@ export function parseProductTable(allItems) {
 
       products.push({
         // Sans code lisible : préfixe "OCR-", jamais mémorisé (voir rememberMatch).
-        cip: code || `OCR-${page}-${row.y}`,
+        cip: code || `OCR-${page + 1}-${row.y}`,
         designation: designation || code,
         rawDesignation: designation || code,
         etat: !consistent ? 'A VERIFIER' : status ? status.toUpperCase().replace(/VOIR\s+GEN/, 'VOIR GEN.') : 'OK',
@@ -274,6 +273,7 @@ export function parseProductTable(allItems) {
         totalEur: printedTotal ?? computed,
         totalCfa: parseInt((cells.cfa || '').replace(/\D/g, ''), 10) || 0,
         hasPrintedTotal: printedTotal !== null,
+        page,
       })
     }
   }
@@ -282,34 +282,60 @@ export function parseProductTable(allItems) {
 
   // À un saut de page, Direct Export imprime parfois la dernière ligne deux
   // fois : en bas de page sans son total, puis complète en haut de la suivante.
-  // La copie sans total est écartée (une ligne sans total et sans jumelle est
-  // gardée, signalée « à vérifier »).
+  // Seule cette copie-là est écartée (la ligne lue juste après, page suivante) ;
+  // toute autre ligne sans total est gardée, signalée « à vérifier » — la même
+  // référence figure souvent deux fois sur une facture.
   const sameLine = (a, b) => a.cip === b.cip && a.qtyDelivered === b.qtyDelivered && a.priceEur === b.priceEur
   return products
-    .filter((p) => p.hasPrintedTotal || !products.some((q) => q.hasPrintedTotal && sameLine(p, q)))
+    .filter((p, i) => {
+      if (p.hasPrintedTotal) return true
+      const next = products[i + 1]
+      return !(next && next.hasPrintedTotal && next.page === p.page + 1 && sameLine(p, next))
+    })
     .map((p) => {
       const line = { ...p }
       delete line.hasPrintedTotal
+      delete line.page
       return line
     })
+}
+
+/**
+ * Pages logiques : les factures de 2018 impriment parfois deux pages côte à côte
+ * sur une feuille, chacune avec son en-tête « CIP ». Sans ce découpage, un seul
+ * des deux tableaux de la feuille serait lu.
+ */
+function logicalPages(allItems) {
+  const pageNumbers = [...new Set(allItems.map((it) => it.page))].sort((a, b) => a - b)
+  return pageNumbers.flatMap((page) => {
+    const items = allItems.filter((it) => it.page === page)
+    const cuts = items.filter((it) => /^CIP$/i.test(it.str)).map((it) => it.x - 45).sort((a, b) => a - b).slice(1)
+    const bounds = [-Infinity, ...cuts, Infinity]
+    return bounds.slice(1).map((max, i) => items.filter((it) => it.x >= bounds[i] && it.x < max))
+  })
 }
 
 /** « Valeur marchandises » imprimée (à défaut « Total Général »), ou null. */
 function extractGoodsValue(allItems) {
   for (const label of [/Valeur\s+marchandises/i, /Total\s+G[ée]n[ée]ral/i]) {
-    const anchor = allItems.find((it) => label.test(it.str))
-    if (!anchor) continue
-    const right = allItems
-      .filter((it) => it.page === anchor.page && Math.abs(it.y - anchor.y) <= 3 && it.x > anchor.x)
-      .sort((a, b) => a.x - b.x)
-    // Le montant va jusqu'au premier « € » (milliers parfois séparés en 2 morceaux).
-    let text = anchor.str.replace(label, '')
-    for (const it of right) {
-      if (text.includes('€')) break
-      text += it.str
+    const amounts = []
+    for (const anchor of allItems.filter((it) => label.test(it.str))) {
+      const right = allItems
+        .filter((it) => it.page === anchor.page && Math.abs(it.y - anchor.y) <= 3 && it.x > anchor.x)
+        .sort((a, b) => a.x - b.x)
+      // Le montant va jusqu'au premier « € » (milliers parfois séparés en 2
+      // morceaux), sans déborder sur le libellé de frais imprimé à côté.
+      let text = anchor.str.replace(label, '')
+      for (const it of right) {
+        if (text.includes('€') || /Frais|Emballage/i.test(it.str)) break
+        text += it.str
+      }
+      const m = text.split('€')[0].replace(/\s/g, '').match(/(\d+[,.]\d{2})$/)
+      if (m) amounts.push(parseEurNum(m[1]))
     }
-    const m = text.split('€')[0].replace(/\s/g, '').match(/(\d+[,.]\d{2})$/)
-    if (m) return parseEurNum(m[1])
+    // Un PDF peut regrouper plusieurs factures : toutes leurs lignes sont lues,
+    // leurs valeurs s'additionnent.
+    if (amounts.length) return Math.round(amounts.reduce((a, b) => a + b, 0) * 100) / 100
   }
   return null
 }
