@@ -231,6 +231,12 @@ function dciMatch(a, b) {
   return Boolean(a && b && (a.startsWith(b) || b.startsWith(a)))
 }
 
+const UNIT = '(?:MCG|MG|ML|UI|G|%)(?![A-Z])'
+const QUANTITY = `\\d+(?:[.,]\\d+)?(?:\\s*${UNIT})?`
+// Une valeur, ou une chaîne d'association « a/b/c » dont chaque terme peut porter son unité.
+const STRENGTH_CHAIN = new RegExp(`${QUANTITY}(?:\\s*\\/\\s*${QUANTITY})*`, 'g')
+const STRENGTH_PART = new RegExp(`(\\d+(?:[.,]\\d+)?)(?:\\s*(${UNIT}))?`, 'g')
+
 /**
  * Dosages et volumes écrits dans un libellé, par unité : « 10MG/ML FL/250 ML »
  * → MG {10}, ML {250}. Lus sur le libellé brut : la normalisation fusionne les
@@ -239,18 +245,43 @@ function dciMatch(a, b) {
 function strengths(label) {
   const found = new Map()
   const text = removeAccents(String(label).toUpperCase())
-  for (const [, number, unit] of text.matchAll(/(\d+(?:[.,]\d+)?)\s*(MCG|MG|ML|UI|G|%)(?![A-Z])/g)) {
-    if (!found.has(unit)) found.set(unit, new Set())
-    found.get(unit).add(parseFloat(number.replace(',', '.')))
+    // « 12MG5 » = 12,5 MG ; « 0MG25 » = 0,25 MG
+    .replace(/(\d+)(MCG|MG|G)(\d)(?![A-Z\d])/g, '$1,$3$2')
+    .replace(/(?<![\d.,])0(MCG|MG|G)(\d{2,3})(?![A-Z\d])/g, '0,$2$1')
+
+  for (const [chain] of text.matchAll(STRENGTH_CHAIN)) {
+    const parts = [...chain.matchAll(STRENGTH_PART)].map(m => [parseFloat(m[1].replace(',', '.')), m[2]])
+    // « 80/12,5MG », « 5MG/160 » : l'unité écrite une fois vaut pour toute la chaîne (jamais ML).
+    const shared = parts.map(p => p[1]).find(u => u && u !== 'ML')
+    for (const [value, own] of parts) {
+      const unit = own || shared
+      if (!unit) continue
+      if (!found.has(unit)) found.set(unit, new Set())
+      found.get(unit).add(value)
+    }
+  }
+  // « 1 000MG », « 100.000 UI » : ajoute la lecture avec séparateur de milliers.
+  for (const [, head, tail, unit] of text.matchAll(/(?<![A-Z\d.,])([1-9]\d{0,2})[\s.](\d{3})\s*(MCG|MG|ML|UI|G|%)(?![A-Z])/g)) {
+    found.get(unit)?.add(Number(head + tail))
   }
   return found
 }
 
-/** Vrai quand les deux libellés chiffrent une même unité sans aucune valeur commune. */
+/**
+ * Vrai quand les deux libellés se contredisent sur une unité. Pour les masses,
+ * l'un doit contenir toutes les valeurs de l'autre (« 80/12,5 » n'est pas
+ * « 40/12,5 ») ; pour le reste, une valeur commune suffit.
+ */
 function strengthConflict(a, b) {
   for (const [unit, values] of a) {
     const other = b.get(unit)
-    if (other && ![...values].some(v => other.has(v))) return true
+    if (!other) continue
+    const aInB = [...values].every(v => other.has(v))
+    const bInA = [...other].every(v => values.has(v))
+    const conflict = ['MG', 'MCG', 'G'].includes(unit)
+      ? !aInB && !bInA
+      : ![...values].some(v => other.has(v))
+    if (conflict) return true
   }
   return false
 }
