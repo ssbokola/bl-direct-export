@@ -1,4 +1,4 @@
-import { fmtEur, fmtF } from '../blConstants'
+import { fmtEurUnit, fmtF } from '../blConstants'
 import { PrimaryButton, RuptureDownloadButtons, SecondaryButton } from './HomeScreen'
 
 /**
@@ -248,7 +248,7 @@ export function ExportScreen({
                       }}
                     >
                       <span className="num" style={{ fontSize: 10.5, color: 'var(--color-neutral-500)' }}>
-                        CIP {x.cip} · {x.qty} u · {fmtEur(x.eur)}
+                        CIP {x.cip} · {x.qty} u · {fmtEurUnit(x.eur)}
                       </span>
                       <span
                         style={{

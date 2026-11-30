@@ -325,10 +325,15 @@ Recherche "dernier prix connu" partagée sur l'accueil (§7). Découverte que le
 - Nom du fournisseur : la regex partagée sautait les retours à la ligne et happait l'initiale de la ligne suivante (« PHARMACIE DE CHAMPEAUX\nM ») — coupé au premier retour à la ligne dans `extractOcrHeaderInfo`.
 - Le dossier `.git` local (synchronisé par Dropbox) avait été retrouvé en retard sur GitHub ; toujours `git fetch` + comparer avant de commiter ici.
 
+### 30/11/2026 — Prix unitaires en euros à 4 décimales
+
+Les prix unitaires gardent 4 décimales à la lecture (les deux parseurs PDF arrondissaient à 3 ; l'OCR gardait déjà 4), s'affichent à 4 (`fmtEurUnit`, `blConstants.js` — Matching, décisions, lignes exclues, import) et se saisissent à 4 (`step="0.0001"` : à 0,01 le navigateur refusait l'ajout manuel d'un « 5,1234 »). Les **montants** (total de ligne, Montant BL) restent au centime, et l'export Médiciel reste en FCFA arrondis au franc. Direct Export imprime 2 décimales, Officine France 4. Non-régression vérifiée : sortie du parseur Direct Export identique sur 3 vraies factures.
+
 ---
 
 ## 13. Limitations connues
 
+- **⚠️ OUVERT — le parseur Direct Export (`pdfParser.js`) ignore des lignes livrées, sans rien signaler** (constaté le 30/11/2026 sur les factures 2261188, 2261189, 2261948 : la somme des lignes lues est inférieure à la « Valeur marchandises » imprimée de 115,97 €, 21,17 € et 99,07 € ; 12 lignes livrées non reprises, dont un code à 14 chiffres, un code à 7 chiffres et des CIP à 13 chiffres ordinaires ; sur 2261948 les lignes manquantes totalisent 103,07 €, donc au moins une ligne lue est aussi fausse). Cause non diagnostiquée. Parade : saisir le « Total facture » à l'import et exiger un écart nul. Référence de test : les lignes livrées imprimées (qté livrée × PU = total) somment exactement à la « Valeur marchandises ».
 - **`Etablissement` codé en dur à `'YOP'`** dans `csvGenerator.js` — l'app ne gère qu'une seule officine pour l'instant.
 - **Pas d'authentification** — `match_memory` et `bl_lines` acceptent l'écriture de quiconque possède la clé publique. Accepté pour un outil d'équipe interne à faible usage (§9) ; premier chantier à rouvrir si ça change.
 - **`writeBlFacts()` best-effort silencieux** — un export terminé pendant que Supabase est injoignable (pause, coupure réseau) perd ses faits de rupture/prix sans aucune alerte (§10). Pas de file d'attente locale de retry aujourd'hui.

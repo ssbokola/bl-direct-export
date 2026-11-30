@@ -431,7 +431,7 @@ function parseOfficineProductLine(cipCode, text) {
     etat: 'OK',
     qtyOrdered: qty,
     qtyDelivered: qty,
-    priceEur: Math.round(prixNetUnit * 1000) / 1000,
+    priceEur: Math.round(prixNetUnit * 10000) / 10000,
     totalEur: Math.round(montantTotal * 100) / 100,
     remise,
     tva,

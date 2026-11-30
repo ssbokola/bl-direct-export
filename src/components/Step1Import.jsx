@@ -12,6 +12,9 @@ const MAX_PHOTOS = 8
 
 const fmtEur2 = (n) => (n || 0).toLocaleString('fr-FR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
 
+// Prix unitaire en euros : 4 décimales, comme sur les factures ("3,8198").
+const roundPrice = (value) => Math.round((parseFloat(value) || 0) * 10000) / 10000
+
 // Valeur numérique → contenu du champ « Total facture » (virgule française).
 const toTotalField = (value) => (value ? String(value).replace('.', ',') : '')
 
@@ -221,7 +224,7 @@ function ManualProductForm({ onAdd, onCancel, medicielProducts }) {
 
   const submit = (e) => {
     e.preventDefault()
-    const priceEur = parseFloat(form.priceEur) || 0
+    const priceEur = roundPrice(form.priceEur)
     const qty = parseInt(form.qtyDelivered) || 1
     if (!form.designation.trim() || priceEur <= 0) return
     onAdd({
@@ -327,7 +330,7 @@ function ManualProductForm({ onAdd, onCancel, medicielProducts }) {
         <input
           type="number"
           min="0"
-          step="0.01"
+          step="0.0001"
           required
           value={form.priceEur}
           onChange={e => setForm(f => ({ ...f, priceEur: e.target.value }))}
@@ -372,7 +375,7 @@ function ManualProductForm({ onAdd, onCancel, medicielProducts }) {
   )
 }
 
-const LINES_GRID = '28px minmax(0,1.3fr) 106px 48px 66px 80px 90px minmax(0,220px) 26px'
+const LINES_GRID = '28px minmax(0,1.3fr) 106px 48px 66px 98px 90px minmax(0,220px) 26px'
 
 const kicker = {
   fontSize: 10.5,
@@ -787,10 +790,12 @@ function BlDocumentCard({ doc, index, total, source, medicielProducts, onUpdate,
                       <input
                         type="number"
                         min="0"
-                        step="0.01"
-                        key={`price-${idx}`}
-                        defaultValue={p.priceEur}
-                        onBlur={(e) => handleEditProduct(idx, 'priceEur', parseFloat(e.target.value) || 0)}
+                        step="0.0001"
+                        // la valeur dans la clé : le champ réaffiche le prix réellement
+                        // retenu (arrondi à 4 décimales) après une correction
+                        key={`price-${idx}-${p.priceEur}`}
+                        defaultValue={Number(p.priceEur || 0).toFixed(4)}
+                        onBlur={(e) => handleEditProduct(idx, 'priceEur', roundPrice(e.target.value))}
                         title="Corriger le prix d'achat si mal lu"
                         className="num"
                         style={{

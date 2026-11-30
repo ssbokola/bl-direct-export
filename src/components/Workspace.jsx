@@ -1,4 +1,4 @@
-import { FILTERS, STEPS, fmtEur, fmtF } from '../blConstants'
+import { FILTERS, STEPS, fmtEur, fmtEurUnit, fmtF } from '../blConstants'
 import { PrimaryButton, RuptureDownloadButtons, SecondaryButton } from './HomeScreen'
 import { CommandsButton, ShortcutKey } from '../uxAdditions.jsx'
 
@@ -54,7 +54,7 @@ export function DecisionPanel({ pending, activeIdx, onJump, onConfirm, onSearch,
             {current.label}
           </div>
           <div className="num" style={{ fontSize: 11.5, color: 'var(--color-neutral-400)', marginTop: 5 }}>
-            CIP {current.cip} · {current.qty} u · {fmtEur(current.eur)}
+            CIP {current.cip} · {current.qty} u · {fmtEurUnit(current.eur)}
           </div>
         </div>
 

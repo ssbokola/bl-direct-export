@@ -62,6 +62,17 @@ export const fmtEur = (n) =>
     maximumFractionDigits: 2,
   }) + ' €'
 
+/**
+ * Prix UNITAIRE en euros : 4 décimales, comme sur les factures fournisseurs
+ * ("3,8198") — arrondi à 2, le prix affiché ne correspondait plus au papier.
+ * Les montants (total de ligne, total du BL) restent au centime : fmtEur.
+ */
+export const fmtEurUnit = (n) =>
+  (n || 0).toLocaleString('fr-FR', {
+    minimumFractionDigits: 4,
+    maximumFractionDigits: 4,
+  }) + ' €'
+
 /** Les prix de vente sont arrondis aux 5 F supérieurs. */
 export const roundUp5 = (v) => Math.ceil(v / 5) * 5
 

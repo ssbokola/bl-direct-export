@@ -313,7 +313,7 @@ function parseProductLine(cipCode, text) {
   for (let j = 0; j < tokens.length; j++) {
     const tok = tokens[j].replace(/[€*_—()]/g, '').trim()
     if (!tok) continue
-    if (/^\d{1,6}([,.]\d{1,2})?$/.test(tok)) {
+    if (/^\d{1,6}([,.]\d{1,4})?$/.test(tok)) {
       numericTokens.push({
         val: parseEurNum(tok),
         idx: j,
@@ -481,7 +481,7 @@ function parseProductLine(cipCode, text) {
     etat: status || 'OK',
     qtyOrdered: qtyComm || qtyLivre,
     qtyDelivered: qtyLivre,
-    priceEur: Math.round(prixUnit * 1000) / 1000,
+    priceEur: Math.round(prixUnit * 10000) / 10000,
     totalEur: Math.round(totalEur * 100) / 100,
     totalCfa,
   }

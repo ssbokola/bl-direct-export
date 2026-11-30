@@ -1,4 +1,4 @@
-import { GRID, STATUS, fmtEur, fmtF } from '../blConstants'
+import { GRID, STATUS, fmtEurUnit, fmtF } from '../blConstants'
 
 /**
  * La table de travail — le cœur de la refonte.
@@ -174,10 +174,10 @@ export function WorkRow({
           </div>
           <div className="num" style={{ fontSize: 10.5, color: 'var(--color-neutral-500)', marginTop: 2 }}>
             {line.med && !excluded && step > 2
-              ? `${line.qty} u · ${fmtEur(line.eur)}`
+              ? `${line.qty} u · ${fmtEurUnit(line.eur)}`
               : `CIP ${line.cip} · ${
                   line.qtyOrdered !== line.qty ? `${line.qty}/${line.qtyOrdered}` : line.qty
-                } u · ${fmtEur(line.eur)}`}
+                } u · ${fmtEurUnit(line.eur)}`}
           </div>
           {line.hasOrderDoc && line.enRupture && (
             <div
