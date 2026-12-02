@@ -19,6 +19,7 @@ export function HomeScreen({
   onClearCompare,
   onOpenArchive,
   onOpenSuppliers,
+  onOpenEstimate,
   supabaseStatus,
 }) {
   const kicker = {
@@ -39,6 +40,9 @@ export function HomeScreen({
               Kemet Services · Ph. Saint Clément
             </div>
           </div>
+          {onOpenEstimate && (
+            <PrimaryButton onClick={onOpenEstimate}>Estimer une commande →</PrimaryButton>
+          )}
           {onOpenSuppliers && (
             <SecondaryButton onClick={onOpenSuppliers}>Fiabilité fournisseurs →</SecondaryButton>
           )}

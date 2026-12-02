@@ -3,6 +3,7 @@ import BlSession from './components/BlSession.jsx'
 import { ArchiveScreen } from './components/ExportScreen.jsx'
 import { HomeScreen } from './components/HomeScreen.jsx'
 import ImportScreen from './components/ImportScreen.jsx'
+import { OrderEstimate } from './components/OrderEstimate.jsx'
 import { makeEmptyDocument } from './blDocument.js'
 import { SupplierReliability } from './components/SupplierReliability.jsx'
 import { fmtF } from './blConstants.js'
@@ -135,6 +136,10 @@ export default function App() {
     content = <SupplierReliability onClose={() => setScreen('landing')} supabaseStatus={supabaseStatus} />
   }
 
+  if (!content && screen === 'estimate') {
+    content = <OrderEstimate onClose={() => setScreen('landing')} supabaseStatus={supabaseStatus} />
+  }
+
   if (!content && screen === 'import') {
     content = (
       <ImportScreen
@@ -179,6 +184,7 @@ export default function App() {
         onClearCompare={() => setCompare([])}
         onOpenArchive={(id) => { setViewing(id); setScreen('archive') }}
         onOpenSuppliers={() => setScreen('suppliers')}
+        onOpenEstimate={() => setScreen('estimate')}
         supabaseStatus={supabaseStatus}
       />
     )

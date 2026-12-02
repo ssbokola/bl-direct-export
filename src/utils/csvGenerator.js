@@ -141,3 +141,41 @@ export function generateRuptureXlsxBlob(rows, meta) {
   const data = XLSX.write(wb, { bookType: 'xlsx', type: 'array' })
   return new Blob([data], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })
 }
+
+/**
+ * L'estimation d'un bon de commande (voir orderEstimate.js) : les totaux en
+ * tête, puis une ligne par produit commandé.
+ */
+export function generateEstimateXlsxBlob(lines, summary, meta) {
+  const info = [
+    ['Estimation du bon de commande', meta.orderFile || ''],
+    ['Établie le', meta.date || ''],
+    ['Taux (1 € en FCFA)', meta.taux],
+    ['Prix d’achat estimé (€)', Math.round(summary.totalEur * 100) / 100],
+    ['Prix d’achat estimé (FCFA)', Math.round(summary.totalFcfa)],
+    [`Frais estimés (${meta.fraisPct} %) (FCFA)`, Math.round(summary.fraisFcfa)],
+    ['Total avec frais (FCFA)', Math.round(summary.totalWithFraisFcfa)],
+    ['Lignes chiffrées', `${summary.pricedLines} sur ${summary.totalLines}`],
+    ['Base du prix', `moyenne des ${meta.lastPurchases} derniers achats enregistrés de chaque produit`],
+    [],
+  ]
+  const header = ['Désignation', 'Qté', 'Historique', 'Prix € (moyenne)', 'Nb d’achats', 'Dernier achat', 'Total €', 'Total FCFA']
+  const rows = lines.map((l) => [
+    l.designation,
+    l.qty,
+    l.priceEur === null ? 'Sans historique' : 'Chiffré',
+    l.priceEur === null ? '' : Math.round(l.priceEur * 10000) / 10000,
+    l.nPurchases || '',
+    l.lastDate ? String(l.lastDate).slice(0, 10) : '',
+    l.priceEur === null ? '' : Math.round(l.totalEur * 100) / 100,
+    l.priceEur === null ? '' : Math.round(l.totalEur * meta.taux),
+  ])
+
+  const ws = XLSX.utils.aoa_to_sheet([...info, header, ...rows])
+  ws['!cols'] = [{ wch: 46 }, { wch: 6 }, { wch: 16 }, { wch: 16 }, { wch: 12 }, { wch: 13 }, { wch: 12 }, { wch: 12 }]
+  const wb = XLSX.utils.book_new()
+  XLSX.utils.book_append_sheet(wb, ws, 'Estimation')
+
+  const data = XLSX.write(wb, { bookType: 'xlsx', type: 'array' })
+  return new Blob([data], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })
+}
