@@ -139,9 +139,11 @@ function groupByY(items, tolerance) {
 // "Produit" ET "Produits" : la copie envoyée au fournisseur (« COMMANDE FRANCE
 // jj-mm-aa.xlsx », en-têtes "Produits" / "Qté Comdée", sans bloc N°/Date) met
 // le pluriel — l'égalité stricte sur "produit" rejetait ce fichier réel.
-// Quantité : "Qté comdée", "Qté commandée", "Quantité commandée".
+// Quantité : "Qté comdée", "Qté commandée", "Quantité commandée" — et, sur le
+// bon de commande du 1er décembre 2026 (en-têtes « PRODUITS » / « QUANTITE »),
+// le mot seul : « Quantité », « Qté », sans accent ni majuscule.
 const EXCEL_PRODUIT_HEADER = /^produits?$/i
-const EXCEL_QTY_HEADER = /qt[ée]\s*com|quantit[ée]\s*command/i
+const EXCEL_QTY_HEADER = /qt[ée]\s*com|quantit[ée]\s*command|^(?:qt[eé]|quantit[eé])\.?$/i
 
 async function parseOrderExcel(file) {
   const arrayBuffer = await file.arrayBuffer()
