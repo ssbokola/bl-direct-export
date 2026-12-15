@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { fmtEur, fmtEurUnit } from '../blConstants.js'
+import { fmtEur, fmtEurUnit, fmtF } from '../blConstants.js'
 import { supabase } from '../utils/supabaseClient.js'
 import { PrimaryButton, SecondaryButton } from './HomeScreen.jsx'
+import { StockEntryPanel } from './ReclamationsStock.jsx'
 import {
   DELAI_DECISION_JOURS,
   DELAI_RELANCE_JOURS,
@@ -9,20 +10,27 @@ import {
   STATUT_LABELS,
   TYPE_HINTS,
   TYPE_LABELS,
+  alertState,
+  alertsSummary,
+  bulkConfirmationSentence,
+  buildDeduitEvent,
   buildWhatsappMessage,
   canonicalSupplierName,
   claimsForRelance,
+  claimsToConfirm,
+  claimsToStock,
   cleanSupplierName,
   daysSince,
+  deductionAmount,
+  etape3Presente,
   findDuplicateClaims,
   formatDateFr,
   groupBySupplier,
   isActive,
   montantEur,
+  parseNombreSaisi,
   sameProduct,
-  summarize,
   supplierKey,
-  urgency,
   validateClaimInput,
   whatsappUrl,
 } from '../utils/reclamations.js'
@@ -50,6 +58,15 @@ import {
  * Pensé pour la chargée de réclamation qui saisit au déballage, parfois sur
  * téléphone : cartes qui se replient (pas de colonnes fixes), champs à 16 px
  * (iOS zoome sinon), gros boutons de choix.
+ *
+ * Étape 3 (décisions du titulaire, 15/12/2026) : à 30 jours on relance, à 60
+ * jours on tranche — un « facturé non livré » se DÉDUIT de la facture suivante
+ * du fournisseur, un « livré non facturé » se MET EN STOCK (fenêtre
+ * ReclamationsStock.jsx). Les anciennes réclamations reprises d'Excel (« à
+ * vérifier ») se confirment d'abord, en bloc ou une par une. Toute décision est
+ * définitive : message d'avertissement + confirmation explicite avant chaque
+ * écriture. Les tuiles et le bandeau « À faire » viennent d'alertsSummary SEUL
+ * (jamais mélangé avec summarize, dont « à relancer » n'a pas le même sens).
  */
 
 const kicker = {
@@ -96,15 +113,26 @@ const inputStyle = {
   fontSize: 16,
 }
 
-// Couleur de l'ancienneté. Jamais seule : le texte « à relancer » /
-// « à trancher » l'accompagne (daltonisme, écran de téléphone au soleil).
-const URGENCY_COLOR = {
+// Couleur de l'ancienneté, selon l'état d'alerte (alertState). Jamais seule :
+// le texte « à relancer » / « à trancher » l'accompagne (daltonisme, écran de
+// téléphone au soleil). Une ancienne réclamation « à vérifier » n'est ni à
+// relancer ni à trancher : il faut d'abord la confirmer, son âge se dit sans alerte.
+const ALERT_COLOR = {
   recente: 'var(--color-neutral-300)',
   a_relancer: 'var(--color-warn)',
   a_trancher: 'var(--color-error)',
+  relancee: 'var(--color-neutral-300)',
+  a_verifier: 'var(--color-neutral-300)',
 }
-const URGENCY_TEXT = { recente: '', a_relancer: ' · à relancer', a_trancher: ' · à trancher' }
+const ALERT_TEXT = { recente: '', a_relancer: ' · à relancer', a_trancher: ' · à trancher', relancee: ' · relancée', a_verifier: '' }
 const RELANCEE_AUJOURDHUI = ' · relancée aujourd’hui'
+
+// Couleur de la pastille de statut (le texte est toujours STATUT_LABELS).
+const STATUT_COLOR = {
+  a_verifier: 'var(--color-warn)',
+  deduite: 'var(--color-accent)',
+  mise_en_stock: 'var(--color-accent)',
+}
 
 const TYPE_COLOR = {
   facture_non_livre: 'var(--color-warn)',
@@ -113,10 +141,17 @@ const TYPE_COLOR = {
 
 const STATUS_FILTERS = [
   { id: 'actives', label: 'Actives' },
-  { id: 'reglees', label: 'Réglées' },
+  { id: 'afaire', label: 'À faire' },
+  { id: 'terminees', label: 'Terminées' },
   { id: 'annulees', label: 'Annulées' },
   { id: 'toutes', label: 'Toutes' },
 ]
+
+// « Terminées » = les trois façons de finir une réclamation sans l'annuler.
+const TERMINEES = new Set(['reglee', 'deduite', 'mise_en_stock'])
+
+const MSG_BASE_PAS_A_JOUR =
+  "La base n'est pas encore à jour pour cette fonction. Rien n'est enregistré : la déduction n'a pas été prise en compte."
 
 const EMPTY_PART = { designation: '', code_mediciel: '', cip: '', quantite: '1', prix: '', picked: false }
 
@@ -147,6 +182,27 @@ const norm = (s) => String(s ?? '').trim().toLowerCase()
 
 function plural(n, one, many) {
   return n > 1 ? many : one
+}
+
+/**
+ * Message d'une écriture de déduction qui échoue. Si la base n'a pas encore la
+ * migration de l'étape 3 (colonne `montant_eur` inconnue, ou liste d'événements
+ * trop courte), on le dit simplement plutôt que de montrer l'erreur technique.
+ * L'erreur d'origine est dans `err.cause` (voir reclamationsApi.js).
+ */
+function messageEcriture(err) {
+  const source = err?.cause || err
+  const code = String(source?.code || '')
+  const brut = String(source?.message || err?.message || '')
+  if (
+    code === 'PGRST204' ||
+    code === '42703' ||
+    code === '23514' ||
+    /montant_eur|prix_achat_fcfa|prix_vente_fcfa|event_valide|champs_coherents|schema cache/i.test(brut)
+  ) {
+    return MSG_BASE_PAS_A_JOUR
+  }
+  return err?.message || 'Erreur inconnue.'
 }
 
 function loadSaisiPar() {
@@ -249,7 +305,13 @@ function useDebouncedLoader(key, enabled, loader, delay = 350) {
 // PrimaryButton/SecondaryButton (accueil) n'ont ni `disabled` côté secondaire
 // ni `type` : ce bouton local couvre les actions de ligne, les pastilles à
 // choisir et les boutons à désactiver.
-function Btn({ children, onClick, disabled, variant = 'secondary', small, pressed, title }) {
+// Cible tactile : à 600 px de large et moins, les boutons de décision font au
+// moins 44 px de haut (un doigt tombe sur « Réglée… » ou « Toujours ouverte » à 30 px).
+// Une media query ne s'écrit pas en style en ligne : une petite feuille, rendue
+// une fois par l'écran (voir <style> dans Reclamations).
+const TOUCH_CSS = '@media (max-width: 600px) { .recl-touch { min-height: 44px; } }'
+
+function Btn({ children, onClick, disabled, variant = 'secondary', small, pressed, title, touch }) {
   const palette = {
     primary: { border: 'var(--color-accent)', color: 'var(--color-accent)' },
     secondary: { border: 'var(--color-divider)', color: 'var(--color-neutral-200)' },
@@ -262,6 +324,7 @@ function Btn({ children, onClick, disabled, variant = 'secondary', small, presse
       disabled={disabled}
       title={title}
       aria-pressed={pressed}
+      className={touch ? 'recl-touch' : undefined}
       style={{
         padding: small ? '6px 10px' : '8px 14px',
         borderRadius: 'var(--radius-md)',
@@ -350,7 +413,10 @@ export function Reclamations({ onClose, supabaseStatus }) {
   const [today, setToday] = useState(() => new Date())
   const [statusFilter, setStatusFilter] = useState('actives')
   const [supplierFilter, setSupplierFilter] = useState('')
-  const [panel, setPanel] = useState(null) // null | 'create' | 'relance'
+  const [panel, setPanel] = useState(null) // null | 'create' | 'relance' | 'confirm'
+  // La fenêtre de mise en stock : { claims, supplierName }. Rendue à côté de
+  // l'écran (jamais dedans) : voir le contrat de ReclamationsStock.jsx.
+  const [stock, setStock] = useState(null)
   const [notice, setNotice] = useState(null)
   const [saisiPar, setSaisiParState] = useState(loadSaisiPar)
 
@@ -412,19 +478,27 @@ export function Reclamations({ onClose, supabaseStatus }) {
     return cle ? claims.filter((c) => supplierKey(c.supplier_name) === cle) : claims
   }, [claims, supplierFilter])
 
-  const summary = useMemo(() => summarize(bySupplier, today), [bySupplier, today])
+  // Les alertes (30 j / 60 j) : alertsSummary SEUL, jamais mélangé avec
+  // summarize. « Actives » n'y figure pas : on le compte ici, c'est simple.
+  const alerts = useMemo(() => alertsSummary(bySupplier, today), [bySupplier, today])
+  const activesCount = useMemo(() => bySupplier.filter(isActive).length, [bySupplier])
 
   const visible = useMemo(() => {
     const keep = {
       actives: (c) => isActive(c),
-      reglees: (c) => c.statut === 'reglee',
+      // « À faire » = à relancer ou à trancher (pas les « à vérifier », qui ont leur bouton).
+      afaire: (c) => {
+        const etat = alertState(c, today)
+        return etat === 'a_relancer' || etat === 'a_trancher'
+      },
+      terminees: (c) => TERMINEES.has(c.statut),
       annulees: (c) => c.statut === 'annulee',
       toutes: () => true,
     }[statusFilter]
     const list = bySupplier.filter(keep)
-    // Les actives : les plus anciennes d'abord, c'est ce qui presse.
-    return statusFilter === 'actives' ? [...list].sort(byDateAsc) : list
-  }, [bySupplier, statusFilter])
+    // Les actives et les « à faire » : les plus anciennes d'abord, c'est ce qui presse.
+    return statusFilter === 'actives' || statusFilter === 'afaire' ? [...list].sort(byDateAsc) : list
+  }, [bySupplier, statusFilter, today])
 
   const items = useMemo(() => buildItems(visible), [visible])
 
@@ -442,8 +516,55 @@ export function Reclamations({ onClose, supabaseStatus }) {
     [configured, unreachable, saisiPar, refresh],
   )
 
+  // La déduction d'un « facturé non livré » : l'événement est construit sur la
+  // réclamation RELUE juste avant d'écrire (un collègue a pu la traiter entre-
+  // temps ; buildDeduitEvent refuse alors tout seul une réclamation déjà
+  // traitée). Définitif : l'erreur remonte à la carte, qui la montre.
+  const handleDeduct = useCallback(
+    async (claim, { blReference, unitPriceEur }, okText) => {
+      if (!configured || unreachable) throw new Error('Le service partagé est indisponible : rien n’a été enregistré.')
+      let fresh
+      try {
+        fresh = await fetchReclamations()
+      } catch (err) {
+        throw new Error(`La liste n’a pas pu être relue (${err.message}). Rien n’a été enregistré : réessayez.`)
+      }
+      const current = fresh.find((c) => c.id === claim.id)
+      if (!current || current.statut !== 'ouverte') {
+        refresh()
+        throw new Error(
+          current
+            ? `Cette réclamation vient d’être traitée (${STATUT_LABELS[current.statut] || current.statut}). Rien n’a été enregistré ; la liste est mise à jour.`
+            : 'Cette réclamation n’existe plus. Rien n’a été enregistré ; la liste est mise à jour.',
+        )
+      }
+      const { reclamationId, payload } = buildDeduitEvent(
+        { claim: current, unitPriceEur },
+        { blReference, saisiPar: saisiPar.trim() || null },
+      )
+      try {
+        await addEvent(reclamationId, payload)
+      } catch (err) {
+        throw new Error(messageEcriture(err), { cause: err })
+      }
+      setNotice({ kind: 'ok', text: okText })
+      refresh()
+    },
+    [configured, unreachable, saisiPar, refresh],
+  )
+
+  // « Mettre en stock… » du bandeau : les « livré non facturé » confirmés de 60
+  // jours et plus, du fournisseur choisi ou de tous.
+  const openStockForView = () => {
+    const list = claimsToStock(claims, supplierFilter || null, today)
+    if (list.length === 0) return
+    const fournisseurs = groupBySupplier(list)
+    setStock({ claims: list, supplierName: supplierFilter || (fournisseurs.length === 1 ? fournisseurs[0].supplier : null) })
+  }
+
   return (
     <div style={{ height: '100dvh', overflowY: 'auto', background: 'var(--color-bg)', color: 'var(--color-text)' }}>
+      <style>{TOUCH_CSS}</style>
       <div style={{ maxWidth: 920, padding: '28px clamp(14px, 4vw, 40px) 60px' }}>
         <header style={{ display: 'flex', alignItems: 'center', gap: 14, marginBottom: 24, flexWrap: 'wrap' }}>
           <img src="/kemet-logo.svg" alt="Kemet Services" style={{ height: 34, width: 'auto', flex: 'none' }} />
@@ -493,7 +614,17 @@ export function Reclamations({ onClose, supabaseStatus }) {
               </div>
             )}
 
-            <SummaryTiles summary={summary} supplier={supplierFilter} />
+            {alerts.total > 0 && (
+              <TodoBanner
+                alerts={alerts}
+                onList={() => setStatusFilter('afaire')}
+                onRelance={() => setPanel('relance')}
+                onStock={openStockForView}
+                onConfirm={() => setPanel('confirm')}
+              />
+            )}
+
+            <SummaryTiles alerts={alerts} actives={activesCount} supplier={supplierFilter} />
 
             <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center', margin: '18px 0 12px' }}>
               <PrimaryButton onClick={() => togglePanel('create')}>Nouvelle réclamation</PrimaryButton>
@@ -554,6 +685,22 @@ export function Reclamations({ onClose, supabaseStatus }) {
               />
             )}
 
+            {panel === 'confirm' && (
+              <ConfirmBulkPanel
+                claims={claims}
+                defaultSupplier={supplierFilter}
+                saisiPar={saisiPar}
+                onSaisiParChange={setSaisiPar}
+                onStale={refresh}
+                onDone={(text) => {
+                  setNotice({ kind: 'ok', text })
+                  setPanel(null)
+                  refresh()
+                }}
+                onClose={() => setPanel(null)}
+              />
+            )}
+
             {claims.length === 0 ? (
               <div style={boxBase}>Aucune réclamation pour l'instant. Utilisez « Nouvelle réclamation » pour noter la première.</div>
             ) : visible.length === 0 ? (
@@ -564,7 +711,7 @@ export function Reclamations({ onClose, supabaseStatus }) {
               <>
                 <div className="num" style={{ fontSize: 12, color: 'var(--color-neutral-500)', marginBottom: 8 }}>
                   {visible.length} réclamation{plural(visible.length, '', 's')}
-                  {statusFilter === 'actives' && ' · les plus anciennes d’abord'}
+                  {(statusFilter === 'actives' || statusFilter === 'afaire') && ' · les plus anciennes d’abord'}
                 </div>
                 <div style={{ border: '1px solid var(--color-divider)', background: 'var(--color-surface)' }}>
                   {items.map((item) =>
@@ -584,6 +731,8 @@ export function Reclamations({ onClose, supabaseStatus }) {
                             linked={i === 0 ? 'first' : 'second'}
                             today={today}
                             onEvent={handleEvent}
+                            onDeduct={handleDeduct}
+                            onStock={(c) => setStock({ claims: [c], supplierName: c.supplier_name })}
                           />
                         ))}
                       </div>
@@ -598,11 +747,29 @@ export function Reclamations({ onClose, supabaseStatus }) {
                         }
                         today={today}
                         onEvent={handleEvent}
+                        onDeduct={handleDeduct}
+                        onStock={(c) => setStock({ claims: [c], supplierName: c.supplier_name })}
                       />
                     ),
                   )}
                 </div>
               </>
+            )}
+
+            {stock && (
+              <StockEntryPanel
+                claims={stock.claims}
+                catalogue={null}
+                supplierName={stock.supplierName}
+                baseAJour={etape3Presente(claims) !== false}
+                onClose={(saved) => {
+                  setStock(null)
+                  if (saved) {
+                    setNotice({ kind: 'ok', text: 'Mise en stock enregistrée : les réclamations concernées sont passées à « Mise en stock ».' })
+                    refresh()
+                  }
+                }}
+              />
             )}
           </>
         )}
@@ -637,44 +804,219 @@ function buildItems(list) {
 }
 
 /* ------------------------------------------------------------------ *
- * Tuiles de synthèse
+ * Bandeau « À faire » et tuiles de synthèse (alertsSummary seul)
  * ------------------------------------------------------------------ */
 
-function SummaryTiles({ summary, supplier }) {
+/**
+ * Une phrase (« 6 à trancher · 3 à relancer · 15 à vérifier ») et les boutons
+ * utiles. Chaque bouton n'apparaît que s'il y a quelque chose à faire avec lui.
+ */
+function TodoBanner({ alerts, onList, onRelance, onStock, onConfirm }) {
+  const parts = []
+  if (alerts.aTrancher > 0) parts.push(`${alerts.aTrancher} à trancher`)
+  if (alerts.aRelancer > 0) parts.push(`${alerts.aRelancer} à relancer`)
+  if (alerts.aVerifier > 0) parts.push(`${alerts.aVerifier} à vérifier`)
+  return (
+    <section aria-label="À faire" style={{ ...warnBox, marginBottom: 14 }}>
+      <div style={{ ...kicker, color: 'var(--color-warn)' }}>À faire</div>
+      <div className="num" style={{ fontSize: 17, fontWeight: 600, marginTop: 3, color: 'var(--color-text)' }}>
+        {parts.join(' · ')}
+      </div>
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
+        {alerts.aRelancer + alerts.aTrancher > 0 && <Btn onClick={onList}>Voir ce qui est à faire</Btn>}
+        {alerts.aRelancer > 0 && <Btn onClick={onRelance}>Relancer le fournisseur</Btn>}
+        {alerts.aMettreEnStock.count > 0 && <Btn onClick={onStock}>Mettre en stock…</Btn>}
+        {alerts.aVerifier > 0 && <Btn onClick={onConfirm}>Confirmer les anciennes…</Btn>}
+      </div>
+    </section>
+  )
+}
+
+function SummaryTiles({ alerts, actives, supplier }) {
+  const deduire = alerts.aDeduire
+  const stock = alerts.aMettreEnStock
+  // Un « facturé non livré » sans prix ne se chiffre pas : on le dit, sans deviner.
+  const deduireDetail = [
+    deduire.count > 0 && !(deduire.montantEur === 0 && deduire.nbSansPrix === deduire.count) ? fmtEur(deduire.montantEur) : null,
+    deduire.nbSansPrix > 0 ? `${deduire.nbSansPrix} sans prix` : null,
+  ]
+    .filter(Boolean)
+    .join(' · ')
   const tiles = [
     // « Actives » comme le filtre : ouvertes ET à vérifier (celles-ci ont aussi leur tuile).
-    { label: 'Actives', value: summary.actives },
-    { label: `À relancer (${DELAI_RELANCE_JOURS} j et plus)`, value: summary.aRelancer, color: summary.aRelancer > 0 ? 'var(--color-warn)' : null },
-    { label: `À trancher (${DELAI_DECISION_JOURS} j et plus)`, value: summary.aTrancher, color: summary.aTrancher > 0 ? 'var(--color-error)' : null },
-    { label: 'À vérifier', value: summary.aVerifier, color: summary.aVerifier > 0 ? 'var(--color-warn)' : null },
-    { label: 'Facturé non livré en jeu', value: fmtEur(summary.montantFactureNonLivreEur), small: true },
-    { label: 'Livré non facturé en jeu', value: fmtEur(summary.montantLivreNonFactureEur), small: true },
+    { label: 'Actives', value: actives },
+    { label: `À relancer (${DELAI_RELANCE_JOURS} j et plus)`, value: alerts.aRelancer, color: alerts.aRelancer > 0 ? 'var(--color-warn)' : null },
+    {
+      label: `À déduire (${DELAI_DECISION_JOURS} j et plus)`,
+      value: deduire.count,
+      color: deduire.count > 0 ? 'var(--color-error)' : null,
+      detail: deduireDetail,
+    },
+    {
+      label: 'À mettre en stock',
+      value: stock.count,
+      color: stock.count > 0 ? 'var(--color-error)' : null,
+      detail: stock.count > 0 ? `${stock.unites.toLocaleString('fr-FR')} unité${plural(stock.unites, '', 's')}` : '',
+    },
+    { label: 'À vérifier', value: alerts.aVerifier, color: alerts.aVerifier > 0 ? 'var(--color-warn)' : null },
   ]
   return (
     <div>
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(128px, 1fr))', gap: 8 }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(138px, 1fr))', gap: 8 }}>
         {tiles.map((t) => (
           <div key={t.label} style={{ ...boxBase, padding: '10px 12px' }}>
             <div style={{ ...kicker, minHeight: 24, lineHeight: 1.3 }}>{t.label}</div>
-            <div
-              className="num"
-              style={{ fontSize: t.small ? 20 : 26, fontWeight: 600, marginTop: 4, color: t.color || 'var(--color-text)' }}
-            >
+            <div className="num" style={{ fontSize: 26, fontWeight: 600, marginTop: 4, color: t.color || 'var(--color-text)' }}>
               {t.value}
             </div>
+            {t.detail && (
+              <div className="num" style={{ fontSize: 11.5, color: 'var(--color-neutral-400)', marginTop: 2, lineHeight: 1.35 }}>
+                {t.detail}
+              </div>
+            )}
           </div>
         ))}
       </div>
       <div style={{ fontSize: 11.5, color: 'var(--color-neutral-500)', marginTop: 6, lineHeight: 1.5 }}>
-        {supplier ? `Chiffres pour ${supplier}.` : 'Chiffres pour tous les fournisseurs.'} Les montants ne comptent que les
-        réclamations actives dont le prix est connu
-        {summary.nbSansPrix > 0 && ` (${summary.nbSansPrix} sans prix, non comptée${plural(summary.nbSansPrix, '', 's')})`}.
+        {supplier ? `Chiffres pour ${supplier}.` : 'Chiffres pour tous les fournisseurs.'} {DELAI_RELANCE_JOURS} jours : on
+        relance. {DELAI_DECISION_JOURS} jours : vous tranchez (déduire de la facture suivante, ou mettre en stock). Une
+        ancienne réclamation « à vérifier » se confirme d'abord.
       </div>
-      <div style={{ fontSize: 11.5, color: 'var(--color-neutral-500)', marginTop: 4, lineHeight: 1.5 }}>
-        Le délai se compte depuis la date du constat. {DELAI_RELANCE_JOURS} jours : on relance le fournisseur.{' '}
-        {DELAI_DECISION_JOURS} jours : le titulaire décide (déduire du règlement de la facture suivante, ou mettre en
-        stock). Une réclamation relancée reste « à relancer » tant qu'elle n'est pas réglée.
+    </div>
+  )
+}
+
+/* ------------------------------------------------------------------ *
+ * Confirmer les anciennes réclamations « à vérifier » (en bloc)
+ * ------------------------------------------------------------------ */
+
+const NOTE_CONFIRMATION_EN_BLOC =
+  'Confirmée en bloc : le fournisseur n’a rien régularisé (ancienne réclamation reprise d’un fichier).'
+
+function ConfirmBulkPanel({ claims, defaultSupplier, saisiPar, onSaisiParChange, onStale, onDone, onClose }) {
+  const groups = useMemo(() => groupBySupplier(claimsToConfirm(claims, null)), [claims])
+  const [choice, setChoice] = useState(() => {
+    const cle = supplierKey(defaultSupplier)
+    const trouve = cle ? groups.find((g) => supplierKey(g.supplier) === cle) : null
+    return trouve ? trouve.supplier : '*'
+  })
+  const [confirming, setConfirming] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState(null)
+  const busyRef = useRef(false)
+
+  const allSuppliers = choice === '*'
+  const list = useMemo(() => claimsToConfirm(claims, allSuppliers ? null : choice), [claims, allSuppliers, choice])
+  const total = groups.reduce((n, g) => n + g.claims.length, 0)
+
+  const confirmer = async () => {
+    if (busyRef.current || list.length === 0) return
+    busyRef.current = true
+    setBusy(true)
+    setError(null)
+    try {
+      // La liste est relue juste avant d'écrire : un collègue a pu en traiter
+      // une depuis. Si elle a changé, on n'écrit RIEN et on remontre la liste.
+      let fresh
+      try {
+        fresh = await fetchReclamations()
+      } catch (err) {
+        throw new Error(`La liste n’a pas pu être relue (${err.message}). Rien n’est enregistré : réessayez.`)
+      }
+      const ids = list.map((c) => c.id)
+      const maintenant = claimsToConfirm(fresh, allSuppliers ? null : choice).map((c) => c.id)
+      if (maintenant.length !== ids.length || maintenant.some((id) => !ids.includes(id))) {
+        onStale()
+        setConfirming(false)
+        throw new Error(
+          'La liste a changé depuis votre affichage (quelqu’un a peut-être déjà traité certaines lignes). Rien n’est enregistré : relisez-la puis confirmez de nouveau.',
+        )
+      }
+      // UN seul envoi pour toutes les lignes : tout est enregistré, ou rien.
+      await addEvent(ids, { event: 'confirme', note: NOTE_CONFIRMATION_EN_BLOC, saisi_par: saisiPar.trim() || null })
+      onDone(
+        `${ids.length} ancienne${plural(ids.length, '', 's')} réclamation${plural(ids.length, '', 's')} confirmée${plural(ids.length, '', 's')} : ${plural(ids.length, 'elle reste ouverte', 'elles restent ouvertes')}. ${plural(ids.length, 'Elle apparaît', 'Elles apparaissent')} maintenant dans « Actives » avec leur vraie urgence.`,
+      )
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      busyRef.current = false
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div style={{ ...boxBase, marginBottom: 16, color: 'var(--color-text)' }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 12 }}>
+        <div style={{ flex: 1, fontFamily: 'var(--font-heading)', fontSize: 17 }}>Confirmer les anciennes réclamations</div>
+        <Btn small onClick={onClose}>Fermer</Btn>
       </div>
+
+      {total === 0 ? (
+        <div style={{ fontSize: 13, color: 'var(--color-neutral-400)' }}>Aucune ancienne réclamation à confirmer.</div>
+      ) : (
+        <>
+          <div style={{ fontSize: 13, color: 'var(--color-neutral-300)', lineHeight: 1.5, marginBottom: 10 }}>
+            Ces lignes viennent d'anciens fichiers Excel. Tant qu'elles ne sont pas confirmées, elles ne partent ni en
+            relance, ni en déduction, ni en mise en stock.
+          </div>
+          <Field label="Quel fournisseur ?">
+            <select
+              value={allSuppliers ? '*' : choice}
+              onChange={(e) => { setChoice(e.target.value); setConfirming(false); setError(null) }}
+              style={inputStyle}
+            >
+              <option value="*">Tous les fournisseurs ({total})</option>
+              {groups.map((g) => (
+                <option key={g.supplier} value={g.supplier}>
+                  {g.supplier} ({g.claims.length})
+                </option>
+              ))}
+            </select>
+          </Field>
+
+          {list.length > 0 && (
+            <details style={{ marginTop: 10, fontSize: 12.5, color: 'var(--color-neutral-400)' }}>
+              <summary style={{ cursor: 'pointer', padding: '13px 0' }}>Voir les {list.length} ligne{plural(list.length, '', 's')}</summary>
+              <ul style={{ margin: '6px 0 0', paddingLeft: 18, lineHeight: 1.5 }}>
+                {list.map((c) => (
+                  <li key={c.id} style={{ overflowWrap: 'anywhere' }}>
+                    {Number(c.quantite).toLocaleString('fr-FR')} × {c.designation}
+                    {allSuppliers ? ` — ${c.supplier_name}` : ''} — {TYPE_LABELS[c.type] || c.type}, constaté le {formatDateFr(c.date_constat)}
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
+
+          {error && <div role="alert" style={{ ...errorBox, marginTop: 10 }}>{error}</div>}
+
+          {list.length === 0 ? (
+            <div style={{ fontSize: 13, color: 'var(--color-neutral-400)', marginTop: 12 }}>Aucune ancienne réclamation pour ce fournisseur.</div>
+          ) : !confirming ? (
+            <div style={{ marginTop: 14 }}>
+              <Btn variant="primary" onClick={() => { setConfirming(true); setError(null) }}>
+                Confirmer ces {list.length} ligne{plural(list.length, '', 's')}…
+              </Btn>
+            </div>
+          ) : (
+            <div style={{ ...warnBox, marginTop: 14 }}>
+              <div style={{ color: 'var(--color-text)', lineHeight: 1.5 }}>
+                {bulkConfirmationSentence(list)} <strong>C'est définitif.</strong>
+              </div>
+              <Field label="Confirmé par (facultatif)" style={{ marginTop: 10 }}>
+                <input value={saisiPar} onChange={(e) => onSaisiParChange(e.target.value)} autoComplete="name" maxLength={100} style={inputStyle} />
+              </Field>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
+                <Btn disabled={busy} onClick={() => setConfirming(false)}>Non</Btn>
+                <Btn variant="primary" disabled={busy} onClick={confirmer}>
+                  {busy ? 'Enregistrement…' : `Oui, confirmer ${list.length} ligne${plural(list.length, '', 's')}`}
+                </Btn>
+              </div>
+            </div>
+          )}
+        </>
+      )}
     </div>
   )
 }
@@ -683,8 +1025,12 @@ function SummaryTiles({ summary, supplier }) {
  * Une réclamation (carte) et ses actions
  * ------------------------------------------------------------------ */
 
-function ClaimCard({ claim, partner, linked, today, onEvent }) {
-  const [mode, setMode] = useState(null) // null | 'regle' | 'annule'
+function ClaimCard({ claim, partner, linked, today, onEvent, onDeduct, onStock }) {
+  const [mode, setMode] = useState(null) // null | 'regle' | 'annule' | 'deduit' | 'confirme'
+  // Déduction : formulaire, puis confirmation (définitif). Le prix est celui de
+  // la facture d'origine s'il est connu, sinon il faut le saisir.
+  const [deduitStep, setDeduitStep] = useState('form') // 'form' | 'confirm'
+  const [deduitPrix, setDeduitPrix] = useState('')
   const [blRef, setBlRef] = useState('')
   const [note, setNote] = useState('')
   const [withPartner, setWithPartner] = useState(true)
@@ -694,14 +1040,19 @@ function ClaimCard({ claim, partner, linked, today, onEvent }) {
   const busyRef = useRef(false)
 
   const active = isActive(claim)
-  const urg = urgency(claim, today)
+  // L'état d'alerte (30 j / 60 j) : à relancer, à trancher, déjà relancée, ou
+  // « à vérifier » (ancienne réclamation à confirmer avant toute décision).
+  const alert = active ? alertState(claim, today) : null
   const days = daysSince(claim.date_constat, today)
   const montant = montantEur(claim)
   const nbRelances = Number(claim.nb_relances) || 0
-  // Relancée aujourd'hui : on le dit à la place de « à relancer » (le travail
-  // est fait). « À trancher » reste affiché : c'est une décision, pas une relance.
+  // Relancée aujourd'hui : on le dit (le travail est fait). « À trancher » reste
+  // affiché : c'est une décision, pas une relance.
   const relanceeAujourdhui = nbRelances > 0 && Boolean(claim.derniere_relance) && daysSince(claim.derniere_relance, today) === 0
-  const urgencyText = active && urg ? (urg === 'a_relancer' && relanceeAujourdhui ? RELANCEE_AUJOURDHUI : URGENCY_TEXT[urg]) : ''
+  const urgencyText = alert ? (alert === 'relancee' && relanceeAujourdhui ? RELANCEE_AUJOURDHUI : ALERT_TEXT[alert]) : ''
+  const aTrancher = alert === 'a_trancher'
+  const deduitCalc = deductionAmount(claim, parseNombreSaisi(deduitPrix))
+  const prixConnu = claim.prix_eur != null && Number(claim.prix_eur) > 0 ? Number(claim.prix_eur) : null
   const partnerActive = Boolean(partner) && isActive(partner)
   const quantite = Number(claim.quantite).toLocaleString('fr-FR')
 
@@ -738,6 +1089,46 @@ function ClaimCard({ claim, partner, linked, today, onEvent }) {
     )
   }
 
+  // Les contrôles du formulaire de déduction, dits en français simple.
+  const deduitPrixNum = parseNombreSaisi(deduitPrix)
+  const deduitPrixErreur =
+    deduitPrix.trim() === ''
+      ? 'Indiquez le prix unitaire HT en euros.'
+      : deduitPrixNum === null
+        ? 'Écrivez un nombre (par exemple 2,145).'
+        : deduitPrixNum <= 0
+          ? 'Le prix doit être supérieur à zéro.'
+          : ''
+  const deduitRefErreur = blRef.trim() === '' ? 'Indiquez le numéro de la facture sur laquelle vous déduisez.' : ''
+
+  const goConfirmDeduit = () => {
+    if (deduitRefErreur || deduitPrixErreur) {
+      setError(deduitRefErreur || deduitPrixErreur)
+      return
+    }
+    setError(null)
+    setDeduitStep('confirm')
+  }
+
+  const submitDeduit = async () => {
+    if (busyRef.current) return
+    const montant = deduitCalc.montantEur
+    const okText = `Déduction enregistrée : ${fmtEur(montant)} sur la facture N° ${blRef.trim()}.`
+    busyRef.current = true
+    setBusy(true)
+    setError(null)
+    try {
+      await onDeduct(claim, { blReference: blRef.trim(), unitPriceEur: deduitPrixNum }, okText)
+      setDone(okText)
+      setMode(null)
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      busyRef.current = false
+      setBusy(false)
+    }
+  }
+
   const submitAnnule = () =>
     run(
       idsWithPartner,
@@ -751,6 +1142,8 @@ function ClaimCard({ claim, partner, linked, today, onEvent }) {
     setBlRef('')
     setNote('')
     setWithPartner(true)
+    setDeduitStep('form')
+    setDeduitPrix(prixConnu !== null ? fmtInput(prixConnu) : '')
   }
 
   return (
@@ -767,7 +1160,7 @@ function ClaimCard({ claim, partner, linked, today, onEvent }) {
           {quantite} ×
         </span>
         <span style={{ fontSize: 14.5, fontWeight: 500, minWidth: 0, overflowWrap: 'anywhere' }}>{claim.designation}</span>
-        <Pill color={claim.statut === 'a_verifier' ? 'var(--color-warn)' : 'var(--color-neutral-300)'} strike={claim.statut === 'annulee'}>
+        <Pill color={STATUT_COLOR[claim.statut] || 'var(--color-neutral-300)'} strike={claim.statut === 'annulee'}>
           {STATUT_LABELS[claim.statut] || claim.statut}
         </Pill>
       </div>
@@ -780,7 +1173,7 @@ function ClaimCard({ claim, partner, linked, today, onEvent }) {
         </span>
         <span className="num">
           constaté le {formatDateFr(claim.date_constat)} ·{' '}
-          <span style={{ color: active && urg ? URGENCY_COLOR[urg] : 'var(--color-neutral-400)', fontWeight: active && urg && urg !== 'recente' ? 600 : 400 }}>
+          <span style={{ color: alert ? ALERT_COLOR[alert] : 'var(--color-neutral-400)', fontWeight: alert === 'a_relancer' || alert === 'a_trancher' ? 600 : 400 }}>
             {days === 0 ? 'aujourd’hui' : `il y a ${days} j`}
             {urgencyText}
           </span>
@@ -815,10 +1208,43 @@ function ClaimCard({ claim, partner, linked, today, onEvent }) {
       )}
 
       {claim.statut === 'a_verifier' && (
-        <div style={{ ...warnBox, padding: '8px 10px', marginTop: 8, fontSize: 12.5 }}>
-          Ancienne réclamation reprise d'un fichier Excel. Est-elle toujours d'actualité ? Dites-le avec les boutons
-          ci-dessous (« Toujours ouverte » ou « Réglée… » : ce choix est définitif). Tant que ce n'est pas fait, elle ne
-          part pas dans les relances.
+        <div
+          title="Ancienne réclamation reprise d'un fichier Excel. Tant qu'elle n'est pas confirmée, elle ne part ni en relance, ni en déduction, ni en mise en stock."
+          style={{ ...warnBox, padding: '8px 10px', marginTop: 8, fontSize: 12.5 }}
+        >
+          À confirmer d'abord (ancienne réclamation reprise d'un fichier).
+        </div>
+      )}
+
+      {/* Plus de 60 jours, confirmée : c'est au titulaire de trancher. */}
+      {aTrancher && !done && claim.type === 'facture_non_livre' && (
+        <div style={{ ...boxBase, padding: '8px 10px', marginTop: 8, fontSize: 12.5, background: 'var(--color-bg)' }}>
+          À déduire de la prochaine facture :{' '}
+          <strong className="num" style={{ color: 'var(--color-text)' }}>
+            {montant !== null ? fmtEur(montant) : 'prix à saisir'}
+          </strong>
+        </div>
+      )}
+      {aTrancher && !done && claim.type === 'livre_non_facture' && (
+        <div style={{ ...boxBase, padding: '8px 10px', marginTop: 8, fontSize: 12.5, background: 'var(--color-bg)' }}>
+          À mettre en stock : reçu depuis plus de {DELAI_DECISION_JOURS} jours, jamais facturé.
+        </div>
+      )}
+
+      {claim.statut === 'deduite' && (
+        <div className="num" style={{ fontSize: 12.5, color: 'var(--color-accent-300)', marginTop: 6 }}>
+          Déduite{claim.date_deduit ? ` le ${formatDateFr(claim.date_deduit)}` : ''}
+          {claim.bl_deduit ? ` · sur la facture ${claim.bl_deduit}` : ''}
+          {claim.montant_deduit_eur != null ? ` · ${fmtEur(Number(claim.montant_deduit_eur))}` : ''}
+        </div>
+      )}
+
+      {claim.statut === 'mise_en_stock' && (
+        <div className="num" style={{ fontSize: 12.5, color: 'var(--color-accent-300)', marginTop: 6 }}>
+          Mise en stock{claim.date_mise_en_stock ? ` le ${formatDateFr(claim.date_mise_en_stock)}` : ''}
+          {claim.ref_mise_en_stock ? ` · fichier ${claim.ref_mise_en_stock}` : ''}
+          {claim.pa_mise_en_stock_fcfa != null ? ` · achat ${fmtF(Number(claim.pa_mise_en_stock_fcfa))} F` : ''}
+          {claim.pv_mise_en_stock_fcfa != null ? ` · vente ${fmtF(Number(claim.pv_mise_en_stock_fcfa))} F` : ''}
         </div>
       )}
 
@@ -836,19 +1262,24 @@ function ClaimCard({ claim, partner, linked, today, onEvent }) {
       )}
 
       {active && !done && mode === null && (
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 10 }}>
-          <Btn small disabled={busy} onClick={() => openMode('regle')}>Réglée…</Btn>
-          {claim.statut === 'a_verifier' && (
-            <Btn
-              small
-              disabled={busy}
-              title="Confirme que le fournisseur n'a pas encore régularisé. Définitif."
-              onClick={() => run([claim.id], { event: 'confirme' }, 'Réclamation confirmée : elle reste ouverte.')}
-            >
-              Toujours ouverte
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px 8px', marginTop: 10 }}>
+          {aTrancher && claim.type === 'facture_non_livre' && (
+            <Btn small touch variant="primary" disabled={busy} onClick={() => openMode('deduit')}>
+              Déduit sur la facture…
             </Btn>
           )}
-          <Btn small variant="danger" disabled={busy} onClick={() => openMode('annule')}>
+          {aTrancher && claim.type === 'livre_non_facture' && (
+            <Btn small touch variant="primary" disabled={busy} onClick={() => onStock(claim)}>
+              Mettre en stock…
+            </Btn>
+          )}
+          <Btn small touch disabled={busy} onClick={() => openMode('regle')}>Réglée…</Btn>
+          {claim.statut === 'a_verifier' && (
+            <Btn small touch disabled={busy} onClick={() => openMode('confirme')}>
+              Toujours ouverte…
+            </Btn>
+          )}
+          <Btn small touch variant="danger" disabled={busy} onClick={() => openMode('annule')}>
             Annuler (erreur de saisie)
           </Btn>
         </div>
@@ -870,10 +1301,88 @@ function ClaimCard({ claim, partner, linked, today, onEvent }) {
           <PartnerCheck partner={partner} partnerActive={partnerActive} checked={withPartner} onChange={setWithPartner} verb="réglée" />
           {error && <div role="alert" style={{ color: 'var(--color-error)', fontSize: 12.5, marginTop: 8 }}>{error}</div>}
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
-            <Btn small variant="primary" disabled={busy} onClick={submitRegle}>
+            <Btn small touch variant="primary" disabled={busy} onClick={submitRegle}>
               {busy ? 'Enregistrement…' : 'Oui, c’est réglé : enregistrer'}
             </Btn>
-            <Btn small disabled={busy} onClick={() => setMode(null)}>Retour</Btn>
+            <Btn small touch disabled={busy} onClick={() => setMode(null)}>Retour</Btn>
+          </div>
+        </div>
+      )}
+
+      {active && !done && mode === 'deduit' && (
+        <div style={{ ...boxBase, marginTop: 10, background: 'var(--color-bg)' }}>
+          {deduitStep === 'form' ? (
+            <>
+              <div style={{ color: 'var(--color-neutral-200)', fontSize: 13, lineHeight: 1.5, marginBottom: 10 }}>
+                Le fournisseur n'a jamais livré ce produit. Vous retirez son montant quand vous réglez sa prochaine
+                facture ; l'appli enregistre seulement que c'est fait.
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 10 }}>
+                <Field label="Facture sur laquelle vous déduisez" hint="Le numéro de la facture que vous réglez.">
+                  <input value={blRef} onChange={(e) => { setBlRef(e.target.value); setError(null) }} style={inputStyle} autoComplete="off" maxLength={200} />
+                </Field>
+                <Field
+                  label="Prix unitaire HT en €"
+                  hint={prixConnu !== null ? 'Prix de la facture d’origine : vous pouvez le corriger.' : 'Prix inconnu : indiquez-le.'}
+                >
+                  <input value={deduitPrix} onChange={(e) => { setDeduitPrix(e.target.value); setError(null) }} inputMode="decimal" style={inputStyle} autoComplete="off" />
+                </Field>
+              </div>
+              <div className="num" style={{ fontSize: 13.5, color: 'var(--color-text)', marginTop: 12 }}>
+                {deduitPrixErreur === '' && deduitCalc.montantEur !== null ? (
+                  <>
+                    Montant à déduire : {quantite} × {fmtEurUnit(deduitCalc.unitPriceEur)} = <strong>{fmtEur(deduitCalc.montantEur)}</strong>
+                  </>
+                ) : (
+                  <span style={{ color: 'var(--color-neutral-500)' }}>Montant à déduire : à calculer (il manque le prix).</span>
+                )}
+              </div>
+              {error && <div role="alert" style={{ color: 'var(--color-error)', fontSize: 12.5, marginTop: 8 }}>{error}</div>}
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
+                <Btn small touch variant="primary" disabled={busy} onClick={goConfirmDeduit}>Continuer</Btn>
+                <Btn small touch disabled={busy} onClick={() => setMode(null)}>Retour</Btn>
+              </div>
+            </>
+          ) : (
+            <>
+              <div style={{ color: 'var(--color-text)', fontSize: 13.5, lineHeight: 1.5 }}>
+                Vous déduisez <strong className="num">{fmtEur(deduitCalc.montantEur ?? 0)}</strong> ({quantite} × {fmtEurUnit(deduitCalc.unitPriceEur ?? 0)}) sur la
+                facture N° <strong>{blRef.trim()}</strong>.
+              </div>
+              <div style={{ fontSize: 12.5, color: 'var(--color-warn)', marginTop: 8, lineHeight: 1.5 }}>
+                C'est définitif : cette réclamation passera à « Déduite » et ne pourra pas être rouverte. Vérifiez que
+                vous avez bien retiré ce montant (ou que vous allez le faire) en réglant cette facture.
+              </div>
+              {error && <div role="alert" style={{ color: 'var(--color-error)', fontSize: 12.5, marginTop: 8 }}>{error}</div>}
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
+                <Btn small touch disabled={busy} onClick={() => { setDeduitStep('form'); setError(null) }}>Retour</Btn>
+                <Btn small touch variant="primary" disabled={busy} onClick={submitDeduit}>
+                  {busy ? 'Enregistrement…' : 'Oui, c’est déduit : enregistrer'}
+                </Btn>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {active && !done && mode === 'confirme' && (
+        <div style={{ ...boxBase, marginTop: 10, background: 'var(--color-bg)' }}>
+          <div style={{ color: 'var(--color-neutral-200)', fontSize: 13, lineHeight: 1.5 }}>
+            Vous confirmez que le fournisseur n'a rien régularisé. <strong>C'est définitif.</strong> La réclamation reste
+            ouverte et pourra être relancée, puis déduite ou mise en stock.
+          </div>
+          {error && <div role="alert" style={{ color: 'var(--color-error)', fontSize: 12.5, marginTop: 8 }}>{error}</div>}
+          <div style={{ display: 'flex', gap: '10px 8px', flexWrap: 'wrap', marginTop: 10 }}>
+            <Btn
+              small
+              touch
+              variant="primary"
+              disabled={busy}
+              onClick={() => run([claim.id], { event: 'confirme' }, 'Réclamation confirmée : elle reste ouverte.')}
+            >
+              {busy ? 'Enregistrement…' : 'Oui, toujours ouverte'}
+            </Btn>
+            <Btn small touch disabled={busy} onClick={() => setMode(null)}>Non, retour</Btn>
           </div>
         </div>
       )}
@@ -891,10 +1400,10 @@ function ClaimCard({ claim, partner, linked, today, onEvent }) {
           <PartnerCheck partner={partner} partnerActive={partnerActive} checked={withPartner} onChange={setWithPartner} verb="annulée" />
           {error && <div role="alert" style={{ color: 'var(--color-error)', fontSize: 12.5, marginTop: 8 }}>{error}</div>}
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
-            <Btn small variant="danger" disabled={busy} onClick={submitAnnule}>
+            <Btn small touch variant="danger" disabled={busy} onClick={submitAnnule}>
               {busy ? 'Annulation…' : 'Oui, annuler'}
             </Btn>
-            <Btn small disabled={busy} onClick={() => setMode(null)}>Non, garder</Btn>
+            <Btn small touch disabled={busy} onClick={() => setMode(null)}>Non, garder</Btn>
           </div>
         </div>
       )}
@@ -1595,8 +2104,8 @@ function RelancePanel({ claims, defaultSupplier, today, saisiPar, onSaisiParChan
             <div style={{ ...warnBox, marginTop: 10, fontSize: 12.5, lineHeight: 1.5 }}>
               {selected.nVerif} réclamation{plural(selected.nVerif, '', 's')} « À vérifier » {plural(selected.nVerif, 'ne part', 'ne partent')} pas
               dans ce message : {plural(selected.nVerif, 'ancienne réclamation reprise', 'anciennes réclamations reprises')} d'un fichier Excel,
-              pas encore confirmée{plural(selected.nVerif, '', 's')}. Dans la liste (filtre « Actives »), cliquez d'abord
-              « Toujours ouverte » ou « Réglée… » sur chacune.
+              pas encore confirmée{plural(selected.nVerif, '', 's')}. Confirmez-{plural(selected.nVerif, 'la', 'les')} d'abord, toutes d'un
+              coup : bouton « Confirmer les anciennes… » en haut de l'écran.
             </div>
           )}
 

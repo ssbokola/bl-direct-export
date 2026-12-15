@@ -1,6 +1,8 @@
 /**
- * Logique PURE des réclamations fournisseur (étape 1) : libellés, délais,
- * urgence, synthèse, message WhatsApp, nettoyage et validation des saisies.
+ * Logique PURE des réclamations fournisseur (étapes 1 à 3) : libellés, délais,
+ * urgence, synthèse, message WhatsApp, nettoyage et validation des saisies ;
+ * étape 3 : alertes à 30 et 60 jours, déduction sur la facture suivante,
+ * mise en stock (voir les sections en fin de fichier).
  *
  * Aucun import de React ni de supabaseClient : ce fichier doit rester
  * importable par Node tel quel (tests `node --test`) et par csvGenerator.js.
@@ -21,22 +23,27 @@ export const TYPE_HINTS = {
   livre_non_facture: 'Reçu, mais pas sur la facture',
 }
 
+// 'deduite' et 'mise_en_stock' (étape 3) sont des fins de vie, comme 'reglee'
+// et 'annulee' : une réclamation dans cet état n'est plus active (isActive).
 export const STATUT_LABELS = {
   ouverte: 'Ouverte',
   a_verifier: 'À vérifier',
   reglee: 'Réglée',
   annulee: 'Annulée',
+  deduite: 'Déduite',
+  mise_en_stock: 'Mise en stock',
 }
 
-// Après 30 jours on relance ; après 60 jours il faut trancher (déduire le
-// montant de la facture suivante, ou mettre en stock) — l'automatisation de
-// ces décisions est l'étape 3, ici ce ne sont que des seuils d'affichage.
+// Après 30 jours on relance ; après 60 jours il faut trancher : déduire le
+// montant de la facture suivante (facturé non livré) ou mettre en stock (livré
+// non facturé). Les alertes (alertState) et les candidats aux décisions
+// (claimsToDeduct, claimsToStock) s'appuient sur ces deux seuils.
 export const DELAI_RELANCE_JOURS = 30
 export const DELAI_DECISION_JOURS = 60
 
 // Les seuls événements que la base accepte (contrainte reclamation_events_
-// event_valide). L'étape 3 en ajoutera ('deduit', 'mis_en_stock').
-export const EVENT_TYPES = ['relance', 'confirme', 'regle', 'annule']
+// event_valide). 'deduit' et 'mis_en_stock' sont ceux de l'étape 3.
+export const EVENT_TYPES = ['relance', 'confirme', 'regle', 'annule', 'deduit', 'mis_en_stock']
 
 // Mêmes bornes que les contraintes CHECK de supabase-setup-reclamations.sql :
 // on refuse ici avec un message clair plutôt que de laisser Postgres répondre
@@ -48,9 +55,19 @@ export const LIMITES = {
   saisi_par: 100,
   note: 1000,
   quantite: 100000,
+  // Étape 3 : montant déduit (en euros) et prix d'achat / de vente (en FCFA).
+  montant_eur: 100000000,
+  prix_fcfa: 100000000,
 }
 
 const MS_PAR_JOUR = 86400000
+
+// « X est trop grand (… au maximum). » : UNE seule formulation, partagée par
+// buildEventRows (écriture du journal) et par le fichier d'entrée en stock
+// (raisonRefus), pour qu'un fichier ne contienne jamais une ligne dont
+// l'événement serait refusé avec un autre message.
+const PLAFOND_PRIX_FCFA_TEXTE = '100 000 000 F'
+const messageTropGrand = (nom, plafond) => `${nom} est trop grand (${plafond} au maximum).`
 
 /* ------------------------------------------------------------------ */
 /* Dates                                                               */
@@ -122,6 +139,8 @@ export function formatDateFr(dateStr) {
 /* État, urgence, montants, synthèse                                   */
 /* ------------------------------------------------------------------ */
 
+// Active = encore à traiter. 'reglee', 'annulee', 'deduite' et 'mise_en_stock'
+// sont terminées : elles ne sont ni relancées, ni comptées, ni alertées.
 export function isActive(claim) {
   return claim?.statut === 'ouverte' || claim?.statut === 'a_verifier'
 }
@@ -155,6 +174,21 @@ export function montantEur(claim) {
   return Math.round(qte * prix * 1e6) / 1e6
 }
 
+/**
+ * Synthèse des étapes 1-2 (écran principal des réclamations).
+ *
+ * ATTENTION : `aRelancer` n'a PAS le même sens ici et dans alertsSummary.
+ *   - summarize.aRelancer   = 30 jours ou plus, TOUT COMPRIS : « à relancer » +
+ *     « à trancher » (60 j et plus), relancées ou non, « à vérifier » comprises
+ *     (urgency ne regarde que l'âge). `aTrancher` en est un sous-ensemble.
+ *   - alertsSummary.aRelancer = « à relancer » SEULEMENT : ni les « à trancher »
+ *     (compteur à part), ni celles déjà relancées depuis le 30e jour, ni les
+ *     « à vérifier » (compteur à part).
+ * Les écrans de l'étape 3 (alertes, déduction, mise en stock) utilisent
+ * alertsSummary SEUL ; summarize ne sert qu'à l'écran de l'étape 1-2. Les deux
+ * noms sont gardés tels quels (rien n'est renommé) : ne jamais additionner ou
+ * comparer les deux `aRelancer`.
+ */
 export function summarize(claims, today = new Date()) {
   const s = {
     actives: 0,
@@ -596,8 +630,32 @@ export function buildConfusionRows({ facture, livre, common } = {}, groupeId = n
   return { rows: entrees.map(([, entree]) => ligneAEcrire(normalizeClaimInput(entree))), errors }
 }
 
-/** → { rows, errors } : un événement par réclamation. `ids` : un id ou un tableau. */
-export function buildEventRows(ids, { event, bl_reference, quantite, note, saisi_par } = {}) {
+// Montant ou prix saisi : un nombre, ou un texte à la française (« 12,5 »).
+// `fourni` = false quand c'est vide (rien n'a été saisi) ; `valeur` vaut NaN
+// quand ce n'est pas un nombre utilisable (booléen, objet, « abc », « 1.234,5 »).
+function lireValeurSaisie(v) {
+  if (v === undefined || v === null) return { fourni: false, valeur: null }
+  if (typeof v === 'string') {
+    const n = versNombre(v)
+    return n === null ? { fourni: false, valeur: null } : { fourni: true, valeur: n }
+  }
+  if (typeof v === 'number') return { fourni: true, valeur: v }
+  return { fourni: true, valeur: NaN }
+}
+
+/**
+ * → { rows, errors } : un événement par réclamation. `ids` : un id ou un tableau.
+ *
+ * Étape 3 : l'événement 'deduit' exige bl_reference (la facture sur laquelle on
+ * déduit) et montant_eur ; 'mis_en_stock' exige bl_reference (la référence du
+ * fichier d'entrée en stock) et peut porter prix_achat_fcfa / prix_vente_fcfa.
+ * Ces trois champs ne sont acceptés QUE pour l'événement qui les utilise : un
+ * montant glissé dans une relance serait enregistré sans que personne ne le voie.
+ * Les événements 'relance', 'confirme', 'regle' et 'annule' ne changent pas
+ * (mêmes colonnes qu'à l'étape 1).
+ */
+export function buildEventRows(ids, payload) {
+  const { event, bl_reference, quantite, note, saisi_par, montant_eur, prix_achat_fcfa, prix_vente_fcfa } = payload || {}
   const errors = []
   if (!EVENT_TYPES.includes(event)) errors.push('Ce type d’événement n’est pas reconnu.')
 
@@ -624,16 +682,50 @@ export function buildEventRows(ids, { event, bl_reference, quantite, note, saisi
   if (qui && qui.length > LIMITES.saisi_par) errors.push('Le nom de la personne qui saisit est trop long.')
   if (texte && texte.length > LIMITES.note) errors.push('La note est trop longue (1 000 caractères au maximum).')
 
+  // Étape 3 : montant déduit (euros) et prix de mise en stock (FCFA).
+  const montant = lireValeurSaisie(montant_eur)
+  const achat = lireValeurSaisie(prix_achat_fcfa)
+  const vente = lireValeurSaisie(prix_vente_fcfa)
+  const controlerValeur = (saisie, borne, nom, plafond) => {
+    if (!saisie.fourni) return
+    if (!Number.isFinite(saisie.valeur) || saisie.valeur < 0) errors.push(`${nom} n’est pas valide (un nombre positif ou nul).`)
+    else if (saisie.valeur > borne) errors.push(messageTropGrand(nom, plafond))
+  }
+  if (event === 'deduit') {
+    if (!ref) errors.push('Indiquez le numéro de la facture sur laquelle vous déduisez.')
+    if (!montant.fourni) errors.push('Indiquez le montant à déduire.')
+    controlerValeur(montant, LIMITES.montant_eur, 'Le montant à déduire', '100 000 000 €')
+  } else if (montant.fourni) {
+    errors.push('Un montant à déduire ne s’enregistre qu’avec une déduction.')
+  }
+  if (event === 'mis_en_stock') {
+    if (!ref) errors.push('Indiquez la référence du fichier d’entrée en stock.')
+    controlerValeur(achat, LIMITES.prix_fcfa, 'Le prix d’achat', PLAFOND_PRIX_FCFA_TEXTE)
+    controlerValeur(vente, LIMITES.prix_fcfa, 'Le prix de vente', PLAFOND_PRIX_FCFA_TEXTE)
+  } else if (achat.fourni || vente.fourni) {
+    errors.push('Les prix d’achat et de vente ne s’enregistrent qu’avec une mise en stock.')
+  }
+
+  // -0 devient 0 : le journal ne doit pas garder un « zéro négatif ».
+  const sansZeroNegatif = (saisie) => (saisie.fourni ? saisie.valeur + 0 : null)
   const rows = errors.length
     ? []
-    : idsValides.map((id) => ({
-        reclamation_id: id,
-        event,
-        bl_reference: ref,
-        quantite: qte,
-        note: texte,
-        saisi_par: qui,
-      }))
+    : idsValides.map((id) => {
+        const ligne = {
+          reclamation_id: id,
+          event,
+          bl_reference: ref,
+          quantite: qte,
+          note: texte,
+          saisi_par: qui,
+        }
+        if (event === 'deduit') ligne.montant_eur = sansZeroNegatif(montant)
+        if (event === 'mis_en_stock') {
+          ligne.prix_achat_fcfa = sansZeroNegatif(achat)
+          ligne.prix_vente_fcfa = sansZeroNegatif(vente)
+        }
+        return ligne
+      })
   return { rows, errors }
 }
 
@@ -1010,4 +1102,665 @@ export function buildRegleEvent(match, options) {
       saisi_par: String(saisiPar ?? '').trim().slice(0, LIMITES.saisi_par) || null,
     },
   }
+}
+
+/**
+ * Une décision définitive est-elle encore possible sur la réclamation telle
+ * qu'elle est dans la liste RELUE juste avant d'écrire ? ('' si oui, sinon une
+ * phrase claire.) Le panneau du BL reste ouvert plusieurs minutes : un collègue
+ * (ou un autre onglet) a pu traiter la même ligne entre-temps. Or la base est en
+ * ajout seul et la vue garde le dernier mot : un second « déduit » écraserait le
+ * premier, et un « déduit » posé après un « réglé » serait invisible.
+ *   kind 'regle'  : la réclamation doit être encore ACTIVE (ouverte ou à vérifier) ;
+ *   autre ('deduit', 'mis_en_stock'…) : elle doit être « ouverte » (confirmée).
+ */
+export function decisionBlockedReason(current, kind) {
+  if (!current) return 'Cette réclamation n’existe plus dans la liste : rien n’a été écrit.'
+  const statut = current.statut
+  if (kind === 'regle' ? isActive(current) : statut === 'ouverte') return ''
+  if (statut === 'a_verifier') return 'À confirmer d’abord : cette ancienne réclamation n’a pas été vérifiée. Rien n’a été écrit.'
+  return `Déjà traitée par un collègue (${STATUT_LABELS[statut] || statut}) : rien n’a été écrit.`
+}
+
+/* ------------------------------------------------------------------ */
+/* Étape 3 : alertes à 30 et 60 jours                                  */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Nombre saisi à la main (« 2,145 », « 1 200 », 12.5) → nombre fini, ou null
+ * si c'est vide, illisible ou pas un nombre. Ne regarde pas le signe : à
+ * l'appelant de refuser un prix négatif.
+ */
+export function parseNombreSaisi(v) {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null
+  if (typeof v !== 'string') return null
+  const n = versNombre(v)
+  return n !== null && Number.isFinite(n) ? n : null
+}
+
+/**
+ * Une relance a-t-elle eu lieu À PARTIR du 30e jour ? Une relance faite au 10e
+ * jour n'a pas servi à l'alerte « à relancer » : on la refait. Jours
+ * calendaires, comme partout (ni fuseau, ni heure d'été).
+ */
+function relanceeDepuisLe30(claim) {
+  const constat = jourCalendaire(claim?.date_constat)
+  const relance = jourCalendaire(claim?.derniere_relance)
+  if (!constat || !relance) return false
+  return numeroJour(relance) >= numeroJour(constat) + DELAI_RELANCE_JOURS
+}
+
+/**
+ * Où en est une réclamation du point de vue des alertes ?
+ *   null         : plus active (réglée, annulée, déduite, mise en stock) ;
+ *   'a_verifier' : ancienne réclamation reprise d'un fichier, à confirmer
+ *                  d'abord, quel que soit son âge ;
+ *   'a_trancher' : 60 jours ou plus (déduire ou mettre en stock) ;
+ *   'relancee'   : 30 jours ou plus, mais déjà relancée depuis le 30e jour ;
+ *   'a_relancer' : 30 jours ou plus, pas encore relancée depuis le 30e jour ;
+ *   'recente'    : moins de 30 jours.
+ * Une entrée illisible ne fait jamais d'exception (une date de constat
+ * illisible compte pour une réclamation récente).
+ */
+export function alertState(claim, today = new Date()) {
+  if (!isActive(claim)) return null
+  if (claim.statut === 'a_verifier') return 'a_verifier'
+  const jours = daysSince(claim.date_constat, today)
+  if (jours >= DELAI_DECISION_JOURS) return 'a_trancher'
+  if (jours >= DELAI_RELANCE_JOURS) return relanceeDepuisLe30(claim) ? 'relancee' : 'a_relancer'
+  return 'recente'
+}
+
+const arrondi6 = (n) => Math.round(n * 1e6) / 1e6
+
+/**
+ * Le tableau de bord des alertes (c'est LUI que les écrans de l'étape 3
+ * utilisent, pas summarize). `aRelancer` ne compte pas les réclamations
+ * déjà relancées depuis le 30e jour (rien à faire de plus), ni les « à
+ * vérifier » (elles ont leur propre compteur : confirmer avant tout), ni les
+ * « à trancher » (60 j et plus : compteur `aTrancher`). Ce n'est donc PAS le
+ * `aRelancer` de summarize, qui regroupe « à relancer » et « à trancher » :
+ * voir le commentaire de summarize. Ici les trois compteurs aRelancer,
+ * aTrancher et aVerifier ne se recouvrent jamais (total = leur somme).
+ * `aDeduire` / `aMettreEnStock` : ce qui est prêt pour une décision, c'est-à-
+ * dire CONFIRMÉ (statut « ouverte ») et vieux de 60 jours ou plus.
+ */
+export function alertsSummary(claims, today = new Date()) {
+  const s = {
+    aRelancer: 0,
+    aTrancher: 0,
+    aVerifier: 0,
+    aDeduire: { count: 0, unites: 0, montantEur: 0, nbSansPrix: 0 },
+    aMettreEnStock: { count: 0, unites: 0 },
+    total: 0,
+  }
+  for (const c of claims || []) {
+    const etat = alertState(c, today)
+    if (etat === 'a_relancer') s.aRelancer += 1
+    else if (etat === 'a_trancher') s.aTrancher += 1
+    else if (etat === 'a_verifier') s.aVerifier += 1
+    if (etat !== 'a_trancher' || c.statut !== 'ouverte') continue
+    const unites = nombreOuNull(c.quantite) ?? 0
+    if (c.type === 'facture_non_livre') {
+      s.aDeduire.count += 1
+      s.aDeduire.unites += unites
+      const m = montantEur(c)
+      if (m === null) s.aDeduire.nbSansPrix += 1
+      else s.aDeduire.montantEur += m
+    } else if (c.type === 'livre_non_facture') {
+      s.aMettreEnStock.count += 1
+      s.aMettreEnStock.unites += unites
+    }
+  }
+  s.aDeduire.unites = arrondi3(s.aDeduire.unites)
+  s.aDeduire.montantEur = arrondi6(s.aDeduire.montantEur)
+  s.aMettreEnStock.unites = arrondi3(s.aMettreEnStock.unites)
+  s.total = s.aRelancer + s.aTrancher + s.aVerifier
+  return s
+}
+
+/* ------------------------------------------------------------------ */
+/* Étape 3 : les réclamations prêtes pour une décision                 */
+/* ------------------------------------------------------------------ */
+
+// `supplierName` null / undefined = tous les fournisseurs. Toute autre valeur
+// se compare par supplierKey ; un nom vide ou blanc ne correspond à AUCUN
+// fournisseur (liste vide) : une facture dont le fournisseur est illisible ne
+// doit jamais se voir proposer les déductions des autres.
+function candidatsAuxDecisions(claims, supplierName, today, type) {
+  const tous = supplierName === null || supplierName === undefined
+  const cle = tous ? '' : supplierKey(supplierName)
+  if (!tous && !cle) return []
+  return (claims || [])
+    .filter(
+      (c) =>
+        c &&
+        c.type === type &&
+        c.statut === 'ouverte' &&
+        daysSince(c.date_constat, today) >= DELAI_DECISION_JOURS &&
+        (tous || supplierKey(c.supplier_name) === cle),
+    )
+    .sort(parDateConstat)
+}
+
+/**
+ * Les « facturé non livré » confirmés (statut « ouverte ») de 60 jours ou plus,
+ * à déduire de la prochaine facture du fournisseur. Les plus anciennes d'abord.
+ */
+export function claimsToDeduct(claims, supplierName, today = new Date()) {
+  return candidatsAuxDecisions(claims, supplierName, today, 'facture_non_livre')
+}
+
+/** Les « livré non facturé » confirmés de 60 jours ou plus, à mettre en stock. */
+export function claimsToStock(claims, supplierName, today = new Date()) {
+  return candidatsAuxDecisions(claims, supplierName, today, 'livre_non_facture')
+}
+
+/**
+ * Les réclamations « à vérifier » (reprises d'anciens fichiers) à confirmer
+ * avant toute décision, du fournisseur demandé (null = tous), les plus
+ * anciennes d'abord. Même règle que ci-dessus pour un nom vide.
+ */
+export function claimsToConfirm(claims, supplierName) {
+  const tous = supplierName === null || supplierName === undefined
+  const cle = tous ? '' : supplierKey(supplierName)
+  if (!tous && !cle) return []
+  return (claims || [])
+    .filter((c) => c && c.statut === 'a_verifier' && (tous || supplierKey(c.supplier_name) === cle))
+    .sort(parDateConstat)
+}
+
+/**
+ * Retire d'une liste de réclamations celles dont l'id est dans `handledIds`
+ * (un Set, un tableau d'ids, ou un objet { [id]: true }). Sert à ne plus
+ * reproposer une réclamation qu'on vient de traiter tant qu'une relecture de la
+ * base n'a pas confirmé son nouvel état : si cette relecture échoue, la liste
+ * affichée est l'ancienne, et sans ce filtre les mêmes lignes seraient
+ * reproposées (et un fichier de mise en stock importé deux fois dans Médiciel).
+ */
+export function excludeHandledClaims(claims, handledIds) {
+  let ids = []
+  if (handledIds instanceof Set || Array.isArray(handledIds)) ids = [...handledIds]
+  else if (handledIds && typeof handledIds === 'object') ids = Object.keys(handledIds).filter((k) => handledIds[k])
+  const traitees = new Set(ids.map(String))
+  return (claims || []).filter((c) => c && !traitees.has(String(c.id)))
+}
+
+/**
+ * La base a-t-elle la migration de l'étape 3 ? On le lit sur les lignes de la
+ * vue `reclamations_suivi` DÉJÀ chargées (aucune requête de plus) : avant la
+ * migration, la vue n'a pas les colonnes `montant_deduit_eur` et
+ * `date_mise_en_stock`. true = présente, false = absente (rien de « déduit » ni
+ * de « mis en stock » ne pourra être écrit : inutile de faire télécharger un
+ * fichier de mise en stock), null = on ne sait pas (aucune ligne lue).
+ */
+export function etape3Presente(rows) {
+  const premiere = Array.isArray(rows) ? rows.find((r) => r && typeof r === 'object') : null
+  if (!premiere) return null
+  return Object.hasOwn(premiere, 'montant_deduit_eur') && Object.hasOwn(premiere, 'date_mise_en_stock')
+}
+
+/**
+ * La phrase de la confirmation en bloc des anciennes réclamations (définitive) :
+ * elle nomme le fournisseur, ou chacun des fournisseurs avec son nombre de
+ * lignes quand le choix couvre « Tous les fournisseurs ». `claims` = les lignes
+ * qui vont être confirmées.
+ */
+export function bulkConfirmationSentence(claims) {
+  const liste = (claims || []).filter(Boolean)
+  const groupes = groupBySupplier(liste)
+  const n = liste.length
+  const lignes = n > 1 ? `ces ${n} lignes` : 'cette ligne'
+  if (groupes.length <= 1) {
+    const nom = groupes[0]?.supplier
+    return `Vous confirmez que ${nom ? `« ${nom} »` : 'le fournisseur'} n’a rien régularisé pour ${lignes}.`
+  }
+  const detail = groupes.map((g) => `${g.supplier} ${g.claims.length}`).join(', ')
+  return `Vous confirmez que ces ${groupes.length} fournisseurs n’ont rien régularisé (${detail}) : ${n} lignes en tout.`
+}
+
+/* ------------------------------------------------------------------ */
+/* Étape 3 : déduction sur la facture suivante (facturé non livré)     */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Le montant à déduire d'une réclamation « facturé non livré » :
+ * quantité × prix unitaire HT en euros.
+ * Un prix saisi (nombre, ou texte à la française « 2,145 ») PRIME sur le prix
+ * connu de la réclamation ; un prix saisi illisible ou négatif est ignoré (on
+ * retombe sur le prix connu). Sans aucun prix : tout est null.
+ * → { unitPriceEur, montantEur, source: 'saisi' | 'facture' | null }
+ */
+export function deductionAmount(claim, unitPriceEur) {
+  const saisi = parseNombreSaisi(unitPriceEur)
+  let prix = null
+  let source = null
+  if (saisi !== null && saisi >= 0) {
+    prix = saisi
+    source = 'saisi'
+  } else {
+    const connu = nombreOuNull(claim?.prix_eur)
+    if (connu !== null && connu >= 0) {
+      prix = connu
+      source = 'facture'
+    }
+  }
+  if (prix === null) return { unitPriceEur: null, montantEur: null, source: null }
+  return { unitPriceEur: prix, montantEur: montantEur({ quantite: claim?.quantite, prix_eur: prix }), source }
+}
+
+/**
+ * Le total d'une déduction. `items` = [{ claim, unitPriceEur? }]. Les lignes
+ * sans prix ne comptent pas dans le montant (on ne devine rien) mais sont
+ * comptées dans nbSansPrix pour que l'écran puisse le dire.
+ * `taux` = nombre de FCFA pour 1 € ; absent ou invalide → montantFcfa null.
+ */
+export function deductionTotals(items, taux) {
+  let somme = 0
+  let nbSansPrix = 0
+  for (const item of items || []) {
+    const m = deductionAmount(item?.claim, item?.unitPriceEur).montantEur
+    if (m === null) nbSansPrix += 1
+    else somme += m
+  }
+  const montant = arrondi6(somme)
+  const t = parseNombreSaisi(taux)
+  return {
+    montantEur: montant,
+    montantFcfa: t !== null && t > 0 ? Math.round(montant * t) : null,
+    nbSansPrix,
+  }
+}
+
+/**
+ * Les lignes du fichier « liste de déductions » du panneau du BL. `rows` = les
+ * lignes à déduire de l'écran : { eligible, ... } (eligible = prix utilisable,
+ * numéro de facture lu, pas cochée « Reçu ») ; `estCochee(row)` dit si la case
+ * « Je déduis » est cochée. Les lignes cochées si l'on en a coché ; sinon TOUTES
+ * les lignes déductibles (jamais celles que l'écran juge non déductibles : « Reçu »
+ * coché, facture non lue, prix inconnu : leur montant fausserait le total que la
+ * comptable déduirait).
+ * → { rows, coches } (`coches` : true si ce sont les lignes cochées).
+ */
+export function deductionListRows(rows, estCochee) {
+  const deductibles = (rows || []).filter((r) => r && r.eligible)
+  const cochees = deductibles.filter((r) => estCochee(r))
+  return cochees.length > 0 ? { rows: cochees, coches: true } : { rows: deductibles, coches: false }
+}
+
+// Un prix ou un montant en euros pour une phrase : virgule, au moins 2
+// décimales, jusqu'à 6 sans zéros de fin (« 2,145 », « 4,29 », « 10,00 »,
+// « 2,123456 »). Six décimales, comme montant_eur (arrondi à 6 décimales dans
+// montantEur) : avec 4, un prix saisi « 2,123456 » s'afficherait « 2,1235 »
+// à côté d'un montant calculé avec le vrai prix, et la note ne se recalculerait
+// plus de tête.
+function formatEuros(n) {
+  const [entier, decimales = ''] = (Math.round(n * 1e6) / 1e6).toFixed(6).replace(/0+$/, '').split('.')
+  return `${entier},${decimales.padEnd(2, '0')}`
+}
+
+// Un montant en FCFA pour une phrase : entier, espace entre les milliers.
+const formatFcfa = (n) => String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ' ')
+
+const sansDepasser = (texte, max) => String(texte ?? '').trim().slice(0, max)
+
+const MSG_A_CONFIRMER = "À confirmer d'abord : cette ancienne réclamation n'a pas été vérifiée."
+const MSG_DEJA_TRAITEE = 'Cette réclamation est déjà traitée.'
+
+/**
+ * Pourquoi une réclamation ne peut PAS faire l'objet d'une décision définitive
+ * (déduction, mise en stock) à cause de son statut ('' si elle le peut). Seule
+ * une réclamation « ouverte » (confirmée, encore active) le peut : une « à
+ * vérifier » doit d'abord être confirmée, les autres sont déjà traitées.
+ * Un claim SANS champ statut (ou statut null) est accepté : on ne sait pas, et
+ * les appels qui ne passent que { type, quantité… } doivent continuer à marcher.
+ * Les écrans ne proposent déjà que les « ouvertes » (claimsToDeduct /
+ * claimsToStock) : ceci empêche une écriture définitive si un écran se trompe.
+ */
+function raisonStatut(claim) {
+  const statut = claim?.statut
+  if (statut === undefined || statut === null || statut === 'ouverte') return ''
+  return statut === 'a_verifier' ? MSG_A_CONFIRMER : MSG_DEJA_TRAITEE
+}
+
+/**
+ * L'événement « déduit » à ajouter pour une réclamation (à passer à
+ * addEvent([reclamationId], payload)) : on a déduit le montant au règlement de
+ * la facture `blReference` du fournisseur.
+ *   item = { claim, unitPriceEur? } (le prix saisi prime sur celui de la réclamation).
+ * Lève une Error au message clair si la réclamation n'est pas « ouverte »
+ * (une « à vérifier » est à confirmer d'abord, les autres sont déjà traitées ;
+ * pas de champ statut = accepté), si ce n'est pas un « facturé non livré », si
+ * le montant est inconnu (aucun prix) ou NUL (prix à 0 : rien à déduire, et un
+ * événement « déduit » à 0 € serait une décision définitive sans objet), si la
+ * facture n'est pas indiquée, ou si l'événement serait refusé par la base
+ * (valeur trop grande…).
+ */
+export function buildDeduitEvent(item, { blReference, saisiPar } = {}) {
+  const claim = item?.claim
+  if (!claim) throw new Error('Aucune réclamation à déduire.')
+  const statutRefuse = raisonStatut(claim)
+  if (statutRefuse) throw new Error(statutRefuse)
+  if (claim.type !== 'facture_non_livre') {
+    throw new Error('On ne déduit que les produits facturés non livrés.')
+  }
+  const ref = String(blReference ?? '').trim()
+  if (!ref) throw new Error('Indiquez le numéro de la facture sur laquelle vous déduisez.')
+  const { unitPriceEur, montantEur: montant, source } = deductionAmount(claim, item.unitPriceEur)
+  if (montant === null) {
+    throw new Error('Le prix de ce produit est inconnu : indiquez son prix unitaire pour calculer le montant à déduire.')
+  }
+  // deductionAmount renvoie 0 (avec sa source) pour un prix à 0 : c'est à
+  // l'écran de le dire gentiment ; ici on refuse d'écrire une décision à 0 €.
+  if (montant <= 0) throw new Error('Le montant à déduire est nul : rien à déduire.')
+  const quantite = quantiteEvenement(quantiteReclamee(claim))
+  const note = `Déduit au règlement de la facture N° ${ref} : ${formatQuantite(claim.quantite)} × ${String(claim.designation ?? '').trim()} à ${formatEuros(unitPriceEur)} € = ${formatEuros(montant)} € HT (${source === 'saisi' ? 'prix saisi' : 'prix de la facture'})`
+  const payload = {
+    event: 'deduit',
+    bl_reference: ref,
+    quantite,
+    montant_eur: montant,
+    note: sansDepasser(note, LIMITES.note),
+    saisi_par: sansDepasser(saisiPar, LIMITES.saisi_par) || null,
+  }
+  // Même contrôle que addEvent : ce que l'on renvoie ne sera jamais refusé après coup.
+  const { errors } = buildEventRows(1, payload)
+  if (errors.length) throw new Error(errors.join(' '))
+  return { reclamationId: claim.id ?? null, payload }
+}
+
+/* ------------------------------------------------------------------ */
+/* Étape 3 : mise en stock (livré non facturé)                         */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Libellé comparable : majuscules, sans accents, tout ce qui n'est pas une
+ * lettre ou un chiffre devient une espace, espaces réduites. RIEN d'autre :
+ * « B/30 » et « B/28 », « 50MG » et « 15MG » restent deux produits.
+ */
+export function normalizeLabel(text) {
+  return cleLibelle(text)
+}
+
+/**
+ * Retrouve dans le catalogue Médiciel (forme de parseMedicielExcel :
+ * [{ code, produit, stockTotal, prixAchatHT, prixVenteTTC, tva, fournisseur }])
+ * le produit d'une réclamation. EXACT, jamais flou :
+ *   'code'    : le code Médiciel de la réclamation est celui du produit ;
+ *   'libelle' : même libellé après normalizeLabel, lettre pour lettre.
+ * Le code est essayé d'abord. Plusieurs produits de même libellé mais de codes
+ * différents = ambigu → { product: null, by: null } : c'est à la personne de
+ * choisir. (Des lignes en double du MÊME code, fréquentes quand un export
+ * liste un produit par emplacement, ne sont pas une ambiguïté.)
+ *
+ * → { product, by, codeDiffere }. `codeDiffere` vaut true quand la réclamation
+ * a un code Médiciel et que le produit trouvé PAR LIBELLÉ en a un AUTRE
+ * (même nom, autre code : autre conditionnement, produit remplacé…) : l'écran
+ * doit le dire avant de mettre en stock sous ce code. false dans tous les
+ * autres cas (trouvé par code, pas de code sur la réclamation, produit sans
+ * code, rien trouvé). `by` et `product` ne changent pas.
+ */
+export function matchCatalogue(claim, catalogue) {
+  const aucun = { product: null, by: null, codeDiffere: false }
+  const produits = (Array.isArray(catalogue) ? catalogue : []).filter(Boolean)
+  const codeCherche = String(claim?.code_mediciel ?? '').trim()
+  const codeDe = (p) => String(p.code ?? '').trim()
+
+  if (codeCherche) {
+    const trouve = produits.find((p) => codeDe(p) === codeCherche)
+    if (trouve) return { product: trouve, by: 'code', codeDiffere: false }
+  }
+
+  const libelle = normalizeLabel(claim?.designation)
+  if (!libelle) return aucun
+  const memes = produits.filter((p) => normalizeLabel(p.produit) === libelle)
+  if (!memes.length) return aucun
+  const codes = new Set(memes.map(codeDe))
+  // Un seul produit, ou plusieurs lignes d'un même code non vide : sans ambiguïté.
+  if (memes.length === 1 || (codes.size === 1 && !codes.has(''))) {
+    const codeTrouve = codeDe(memes[0])
+    return { product: memes[0], by: 'libelle', codeDiffere: codeCherche !== '' && codeTrouve !== '' && codeTrouve !== codeCherche }
+  }
+  return aucun
+}
+
+// Prix en FCFA entier, strictement positif, sinon null (0 et « inconnu » se
+// valent : on ne met jamais un produit en stock à 0 F).
+function prixFcfaPositif(v) {
+  const n = parseNombreSaisi(v)
+  if (n === null) return null
+  const r = Math.round(n)
+  return r > 0 ? r : null
+}
+
+/**
+ * Les prix proposés pour la mise en stock, en FCFA entiers.
+ *   PA : prix d'achat HT du catalogue Médiciel s'il est > 0 ('mediciel'), sinon
+ *        le dernier prix de revient (puis d'achat) enregistré dans bl_lines
+ *        (`latestPrice`, une ligne de la vue latest_product_prices : 'historique') ;
+ *   PV : prix de vente TTC du catalogue Médiciel s'il est > 0, sinon null.
+ * Sans produit : tout est null (un produit jamais acheté n'a pas de prix à
+ * proposer : l'écran demande le prix).
+ */
+export function proposePrices(product, latestPrice) {
+  if (!product) return { paFcfa: null, pvFcfa: null, paSource: null, pvSource: null, tva: null }
+  let paFcfa = prixFcfaPositif(product.prixAchatHT)
+  let paSource = paFcfa === null ? null : 'mediciel'
+  if (paFcfa === null) {
+    paFcfa = prixFcfaPositif(latestPrice?.prix_revient_fcfa) ?? prixFcfaPositif(latestPrice?.prix_achat_fcfa)
+    paSource = paFcfa === null ? null : 'historique'
+  }
+  const pvFcfa = prixFcfaPositif(product.prixVenteTTC)
+  return { paFcfa, pvFcfa, paSource, pvSource: pvFcfa === null ? null : 'mediciel', tva: product.tva ?? null }
+}
+
+/**
+ * La référence du fichier d'entrée en stock : « RECL » + AAMMJJ (jour
+ * calendaire local) + suffixe facultatif, 20 caractères au plus. Ex.
+ * 'RECL261215'. Sert de n° de facture dans le fichier Médiciel et de
+ * bl_reference de l'événement 'mis_en_stock'.
+ */
+export function stockEntryReference(today = new Date(), suffix = '') {
+  const j = jourCalendaire(today) || jourCalendaire(new Date())
+  const deux = (n) => String(n).padStart(2, '0')
+  const base = `RECL${deux(j.y % 100)}${deux(j.m)}${deux(j.d)}`
+  return base + sansDepasser(suffix, 20 - base.length)
+}
+
+/**
+ * Le suffixe d'une référence de fichier d'entrée en stock : l'heure (hhmm, heure
+ * locale) puis, pour le 2e, 3e… fichier préparé sur le même appareil, une lettre
+ * (B, C… ; au-delà de Z, un nombre). `n` = combien de fichiers ont déjà été
+ * préparés aujourd'hui sur cet appareil (0 = le premier).
+ * Pourquoi l'heure : le compteur du jour est propre à chaque navigateur ; sur
+ * deux postes le même jour, deux fichiers différents auraient eu la même
+ * référence « RECLaammjj » (même n° de facture dans Médiciel, même
+ * bl_reference dans le journal). Avec l'heure, il faudrait deux fichiers à la
+ * même minute pour que cela arrive. 'RECL261215' + '1432' + 'B' = 15 caractères
+ * (20 au plus).
+ */
+export function stockEntryFileSuffix(today = new Date(), n = 0) {
+  const d = today instanceof Date && !Number.isNaN(today.getTime()) ? today : new Date()
+  const deux = (v) => String(v).padStart(2, '0')
+  const lettre = n <= 0 ? '' : n <= 25 ? String.fromCharCode(65 + n) : String(n + 1)
+  return `${deux(d.getHours())}${deux(d.getMinutes())}${lettre}`
+}
+
+const MSG_QUANTITE_INVALIDE = 'La quantité n’est pas valide.'
+const MSG_QUANTITE_DECIMALE = 'La quantité doit être un nombre entier (pas de virgule).'
+
+/**
+ * La quantité à mettre en stock pour un item → { quantite, raison }
+ * (`quantite` null et `raison` renseignée quand elle n'est pas utilisable).
+ * C'est la MÊME règle pour le fichier Médiciel, les totaux et l'événement
+ * « mis en stock » : ce qui entre dans le fichier est ce qui sera enregistré.
+ *
+ * Quantité = celle de l'item si elle est donnée (la personne peut en mettre
+ * moins que la réclamation), sinon celle de la réclamation. Elle doit être :
+ *   - un nombre > 0 et dans les bornes de la base (LIMITES.quantite), sinon
+ *     « pas valide » ;
+ *   - ENTIÈRE : Médiciel compte des unités (boîtes) entières, une demi-boîte
+ *     n'entre pas en stock ; une décimale est refusée avec sa raison ;
+ *   - jamais SUPÉRIEURE à celle de la réclamation (si elle est lisible) :
+ *     on ne met pas en stock plus que ce qui a été livré sans être facturé.
+ * Choix : REFUS avec raison plutôt que plafonnement silencieux. Un plafond qui
+ * rognerait « 25 » en « 20 » en douce ferait dire au fichier autre chose que ce
+ * que la personne a tapé et validé à l'écran ; un refus, lui, se voit et se
+ * corrige. (Quantité de la réclamation illisible : pas de plafond connu.)
+ */
+function controlerQuantiteItem(item) {
+  const donnee = item?.quantite
+  const brute = donnee === undefined || donnee === null || donnee === '' ? item?.claim?.quantite : donnee
+  const n = parseNombreSaisi(brute)
+  if (n === null || n <= 0 || n > LIMITES.quantite) return { quantite: null, raison: MSG_QUANTITE_INVALIDE }
+  if (!Number.isInteger(n)) return { quantite: null, raison: MSG_QUANTITE_DECIMALE }
+  const plafond = quantiteReclamee(item?.claim)
+  if (plafond !== null && n > plafond) {
+    return { quantite: null, raison: `La quantité dépasse celle de la réclamation (${formatQuantite(plafond)} au maximum).` }
+  }
+  return { quantite: n, raison: '' }
+}
+
+const codeDuProduit = (product) => String(product?.code ?? '').trim()
+
+// Pourquoi un item ne peut pas entrer dans le fichier ('' s'il le peut).
+// Même contrôle, dans les mêmes termes, que buildMisEnStockEvent (statut,
+// quantité, prix, bornes) : un fichier ne doit jamais contenir une ligne dont
+// l'événement « mis en stock » serait refusé ensuite.
+function raisonRefus(item) {
+  const claim = item?.claim
+  if (!claim) return 'Il manque la réclamation.'
+  const statut = raisonStatut(claim)
+  if (statut) return statut
+  if (claim.type !== undefined && claim.type !== null && claim.type !== 'livre_non_facture') {
+    return 'Ce n’est pas un produit livré non facturé.'
+  }
+  if (!item.product) return 'Le produit Médiciel n’est pas choisi.'
+  if (!codeDuProduit(item.product)) return 'Ce produit n’a pas de code Médiciel.'
+  const { raison: raisonQuantite } = controlerQuantiteItem(item)
+  if (raisonQuantite) return raisonQuantite
+  const pa = prixFcfaPositif(item.paFcfa)
+  const pv = prixFcfaPositif(item.pvFcfa)
+  if (pa === null && pv === null) return 'Les prix d’achat et de vente manquent.'
+  if (pa === null) return 'Le prix d’achat manque.'
+  if (pv === null) return 'Le prix de vente manque.'
+  const tropGrands = []
+  if (pa > LIMITES.prix_fcfa) tropGrands.push(messageTropGrand('Le prix d’achat', PLAFOND_PRIX_FCFA_TEXTE))
+  if (pv > LIMITES.prix_fcfa) tropGrands.push(messageTropGrand('Le prix de vente', PLAFOND_PRIX_FCFA_TEXTE))
+  return tropGrands.join(' ')
+}
+
+/**
+ * Les lignes du fichier d'entrée en stock, dans la forme attendue par
+ * generateXlsxBlob (csvGenerator.js). items = [{ claim, product, paFcfa,
+ * pvFcfa, quantite? }]. Un item n'entre dans le fichier que s'il passe les
+ * MÊMES contrôles que l'événement buildMisEnStockEvent : réclamation « livré
+ * non facturé » ouverte (ou sans statut), produit Médiciel AVEC code, quantité
+ * entière > 0 et jamais supérieure à celle de la réclamation (voir
+ * controlerQuantiteItem : refus avec raison, pas de plafonnement discret), prix
+ * d'achat et de vente > 0 et au plus 100 000 000 F ; les autres vont dans
+ * `ignored` avec la raison, en français courant. Quantité commandée = quantité
+ * livrée : Médiciel ne doit pas y voir une rupture.
+ */
+export function buildStockEntryProducts(items) {
+  const products = []
+  const ignored = []
+  for (const item of items || []) {
+    const raison = raisonRefus(item)
+    if (raison) {
+      ignored.push({ item, raison })
+      continue
+    }
+    const { quantite } = controlerQuantiteItem(item)
+    products.push({
+      codeMediciel: codeDuProduit(item.product),
+      libelle: String(item.product.produit ?? '').trim() || String(item.claim.designation ?? '').trim(),
+      qtyOrdered: quantite,
+      qtyDelivered: quantite,
+      paCfa: prixFcfaPositif(item.paFcfa),
+      pvPublic: prixFcfaPositif(item.pvFcfa),
+      tva: item.product.tva ?? '',
+    })
+  }
+  return { products, ignored }
+}
+
+/**
+ * Les totaux d'une mise en stock = ceux du FICHIER : ne comptent que les items
+ * que buildStockEntryProducts retiendrait (produit avec code, quantité valable,
+ * PA > 0, PV > 0, bornes, bon type, réclamation ouverte). Les autres ne
+ * comptent ni en unités ni en valeur.
+ * → { lignes, ignorees, unites, valeurAchatFcfa, valeurVenteFcfa, nbSansPrix }
+ *   lignes  : nombre de lignes retenues (celles du fichier) ;
+ *   ignorees: nombre d'items écartés (lignes + ignorees = nombre d'items) ;
+ *   unites  : somme des quantités retenues ;
+ *   valeurAchatFcfa / valeurVenteFcfa : FCFA entiers, au prix d'achat / de vente ;
+ *   nbSansPrix : parmi les items écartés, ceux auxquels il manque le prix
+ *     d'achat ou le prix de vente (qu'ils soient aussi écartés pour une autre
+ *     raison ou non) : l'écran peut dire « N sans prix ».
+ */
+export function stockEntryTotals(items) {
+  const { products, ignored } = buildStockEntryProducts(items)
+  let unites = 0
+  let achat = 0
+  let vente = 0
+  for (const p of products) {
+    unites += p.qtyDelivered
+    achat += p.qtyDelivered * p.paCfa
+    vente += p.qtyDelivered * p.pvPublic
+  }
+  const nbSansPrix = ignored.filter(
+    ({ item }) => prixFcfaPositif(item?.paFcfa) === null || prixFcfaPositif(item?.pvFcfa) === null,
+  ).length
+  return {
+    lignes: products.length,
+    ignorees: ignored.length,
+    unites,
+    valeurAchatFcfa: Math.round(achat),
+    valeurVenteFcfa: Math.round(vente),
+    nbSansPrix,
+  }
+}
+
+/**
+ * L'événement « mis en stock » à ajouter pour une réclamation, une fois le
+ * fichier importé dans Médiciel : `reference` = celle du fichier
+ * (stockEntryReference). item = { claim, product, paFcfa, pvFcfa, quantite? }.
+ * Lève une Error au message clair si la réclamation n'est pas « ouverte » (une
+ * « à vérifier » est à confirmer d'abord, les autres sont déjà traitées ; pas de
+ * champ statut = accepté), si ce n'est pas un « livré non facturé », si la
+ * référence, le produit, la quantité (entière, au plus celle de la réclamation)
+ * ou un prix manque ou sort des bornes.
+ */
+export function buildMisEnStockEvent(item, { reference, saisiPar } = {}) {
+  const claim = item?.claim
+  if (!claim) throw new Error('Aucune réclamation à mettre en stock.')
+  const statutRefuse = raisonStatut(claim)
+  if (statutRefuse) throw new Error(statutRefuse)
+  if (claim.type !== 'livre_non_facture') {
+    throw new Error('On ne met en stock que les produits livrés non facturés.')
+  }
+  const ref = String(reference ?? '').trim()
+  if (!ref) throw new Error('Indiquez la référence du fichier d’entrée en stock.')
+  if (!item.product || !codeDuProduit(item.product)) throw new Error('Choisissez le produit Médiciel (avec son code).')
+  const { quantite, raison: raisonQuantite } = controlerQuantiteItem(item)
+  if (quantite === null) throw new Error(raisonQuantite)
+  const pa = prixFcfaPositif(item.paFcfa)
+  const pv = prixFcfaPositif(item.pvFcfa)
+  if (pa === null || pv === null) throw new Error('Il manque le prix d’achat ou le prix de vente (en FCFA, supérieur à zéro).')
+
+  const produit = String(item.product.produit ?? '').trim() || String(claim.designation ?? '').trim()
+  const note = `Mis en stock (fichier ${ref}) : produit Médiciel « ${produit} » (code ${codeDuProduit(item.product)}), PA ${formatFcfa(pa)} F, PV ${formatFcfa(pv)} F`
+  const payload = {
+    event: 'mis_en_stock',
+    bl_reference: ref,
+    quantite,
+    prix_achat_fcfa: pa,
+    prix_vente_fcfa: pv,
+    note: sansDepasser(note, LIMITES.note),
+    saisi_par: sansDepasser(saisiPar, LIMITES.saisi_par) || null,
+  }
+  const { errors } = buildEventRows(1, payload)
+  if (errors.length) throw new Error(errors.join(' '))
+  return { reclamationId: claim.id ?? null, payload }
 }

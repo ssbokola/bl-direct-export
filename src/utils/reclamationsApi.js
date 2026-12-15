@@ -131,12 +131,15 @@ export async function createConfusion({ facture, livre, common } = {}) {
 }
 
 /**
- * Ajoute un événement (relance, confirme, regle, annule) à une ou plusieurs
- * réclamations, en un seul appel insert. `reclamationIds` : un id ou un
- * tableau d'ids.
+ * Ajoute un événement (relance, confirme, regle, annule, deduit, mis_en_stock)
+ * à une ou plusieurs réclamations, en un seul appel insert. `reclamationIds` :
+ * un id ou un tableau d'ids. `payload` = { event, bl_reference, quantite, note,
+ * saisi_par } + montant_eur (deduit) ou prix_achat_fcfa / prix_vente_fcfa
+ * (mis_en_stock) : buildEventRows contrôle tout et refuse les champs qui ne
+ * vont pas avec l'événement.
  */
-export async function addEvent(reclamationIds, { event, bl_reference, quantite, note, saisi_par } = {}) {
-  const { rows, errors } = buildEventRows(reclamationIds, { event, bl_reference, quantite, note, saisi_par })
+export async function addEvent(reclamationIds, payload = {}) {
+  const { rows, errors } = buildEventRows(reclamationIds, payload)
   if (errors.length) throw new Error(errors.join(' '))
   return executer('Impossible d’enregistrer cette action', async (db) => {
     const { data, error } = await db.from('reclamation_events').insert(rows).select()
@@ -213,6 +216,47 @@ export async function searchProducts(query) {
       .limit(300)
     if (error) throw error
     return dedupeProducts(data, 15)
+  })
+}
+
+// Une requête `.in()` met tous les codes dans l'adresse : par paquets pour
+// qu'elle reste courte, et la vue n'a qu'une ligne par code (jamais plus de
+// PAQUET_CODES lignes en retour, donc aucune pagination à gérer).
+const PAQUET_CODES = 100
+
+/**
+ * Le dernier prix connu de chaque produit demandé (vue `latest_product_prices`,
+ * alimentée par bl_lines : une ligne par code Médiciel, la plus récente).
+ * `codes` : codes Médiciel, dédoublonnés et nettoyés ici ; liste vide → {} sans
+ * aucune requête. Renvoie { [code_mediciel]: { code_mediciel, designation,
+ * prix_achat_fcfa, prix_revient_fcfa, supplier_name, created_at } } ; un code
+ * jamais acheté est simplement absent. Lecture seule.
+ */
+export async function fetchLatestPrices(codes) {
+  const propres = [
+    ...new Set(
+      (Array.isArray(codes) ? codes : [])
+        .map((c) => (c === null || c === undefined ? '' : String(c).trim()))
+        .filter(Boolean),
+    ),
+  ]
+  if (!propres.length) return {}
+  return executer('Impossible de lire les derniers prix connus', async (db) => {
+    const trouves = new Map()
+    for (let i = 0; i < propres.length; i += PAQUET_CODES) {
+      const { data, error } = await db
+        .from('latest_product_prices')
+        .select('code_mediciel, designation, prix_achat_fcfa, prix_revient_fcfa, supplier_name, created_at')
+        .in('code_mediciel', propres.slice(i, i + PAQUET_CODES))
+      if (error) throw error
+      for (const ligne of data || []) {
+        const code = String(ligne?.code_mediciel ?? '').trim()
+        if (code) trouves.set(code, ligne)
+      }
+    }
+    // fromEntries crée des propriétés propres : un code « __proto__ » ne
+    // détournerait pas l'objet.
+    return Object.fromEntries(trouves)
   })
 }
 

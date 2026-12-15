@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { fmtEur, fmtF } from '../blConstants'
 import { searchLatestPrices } from '../utils/priceHistory.js'
+import { useClaimsAlert } from '../useClaimsAlert.js'
 
 /**
  * Accueil — reprise du BL en cours, dépôt d'un nouveau BL, historique.
@@ -50,7 +51,7 @@ export function HomeScreen({
             <SecondaryButton onClick={onOpenSuppliers}>Fiabilité fournisseurs →</SecondaryButton>
           )}
           {onOpenReclamations && (
-            <SecondaryButton onClick={onOpenReclamations}>Réclamations →</SecondaryButton>
+            <ReclamationsButton onClick={onOpenReclamations} supabaseStatus={supabaseStatus} />
           )}
         </header>
 
@@ -304,6 +305,54 @@ export function HomeScreen({
         )}
       </div>
     </div>
+  )
+}
+
+/**
+ * « Réclamations → », avec une courte ligne quand il y a quelque chose à faire
+ * (« 3 à relancer · 6 à trancher »). Un composant à part : le chargement des
+ * alertes (useClaimsAlert) ne se fait que là où le bouton existe — l'accueil est
+ * aussi rendu DANS une session de BL, sans ce bouton, et n'a rien à lire alors.
+ * Rien ne s'affiche s'il n'y a rien à faire, ou si la lecture échoue : l'accueil
+ * n'est jamais gêné.
+ */
+function ReclamationsButton({ onClick, supabaseStatus }) {
+  const { summary } = useClaimsAlert({ enabled: supabaseStatus !== 'unreachable' && supabaseStatus !== 'unconfigured' })
+  const parts = []
+  if (summary && summary.total > 0) {
+    if (summary.aRelancer > 0) parts.push(`${summary.aRelancer} à relancer`)
+    if (summary.aTrancher > 0) parts.push(`${summary.aTrancher} à trancher`)
+    if (summary.aVerifier > 0) parts.push(`${summary.aVerifier} à vérifier`)
+  }
+  const alerte = parts.join(' · ')
+  return (
+    <button
+      onClick={onClick}
+      style={{
+        // Même allure que SecondaryButton ; sur deux lignes seulement quand il y a une alerte.
+        display: 'flex',
+        flexDirection: 'column',
+        alignItems: 'flex-start',
+        gap: 2,
+        maxWidth: '100%',
+        padding: '6px 14px',
+        borderRadius: 'var(--radius-md)',
+        border: `1px solid ${alerte ? 'color-mix(in srgb, var(--color-warn) 55%, transparent)' : 'var(--color-divider)'}`,
+        background: 'transparent',
+        color: 'var(--color-neutral-200)',
+        fontFamily: 'inherit',
+        fontSize: 13,
+        textAlign: 'left',
+        cursor: 'pointer',
+      }}
+    >
+      <span style={{ whiteSpace: 'nowrap' }}>Réclamations →</span>
+      {alerte && (
+        <span className="num" style={{ fontSize: 11.5, color: 'var(--color-warn)', lineHeight: 1.3 }}>
+          {alerte}
+        </span>
+      )}
+    </button>
   )
 }
 

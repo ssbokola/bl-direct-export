@@ -57,7 +57,10 @@ export default function BlSession({
   // chiffres (refreshKey), sans être remonté, pour garder le focus clavier.
   const [claimsOpen, setClaimsOpen] = useState(false)
   const [claimsTick, setClaimsTick] = useState(0)
-  usePaletteShortcut(setPaletteOpen)
+  // ⌘K coupé tant que le panneau des réclamations est ouvert (il est modal) :
+  // sinon la palette s'ouvrirait derrière lui, et un Entrée sur le bouton du
+  // bandeau à sa fermeture pourrait lancer « Import des fichiers » (session perdue).
+  usePaletteShortcut(setPaletteOpen, !claimsOpen)
   const { away, dismiss: dismissAway } = useAwayDetection(ws.step === 2)
 
   // Navigation ↑↓/Entrée sur la ligne sélectionnée, à l'étape Matching —
@@ -66,6 +69,10 @@ export default function BlSession({
   useEffect(() => {
     if (ws.step !== 2) return undefined
     const onKey = (e) => {
+      // Le panneau des réclamations (et sa fenêtre de mise en stock) est modal :
+      // ses touches ne servent pas à la ligne sélectionnée du plan de travail,
+      // même si une des fenêtres oubliait d'arrêter la propagation.
+      if (claimsOpen) return
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
         if (e.key === 'Escape') ws.setExpanded(null)
         return
@@ -91,7 +98,7 @@ export default function BlSession({
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [ws])
+  }, [ws, claimsOpen])
 
   const fuse = useMemo(
     () => (medicielProducts?.length ? buildSearchIndex(medicielProducts) : null),
@@ -473,6 +480,10 @@ export default function BlSession({
           supplierName={supplierName}
           lines={ws.lines}
           blDocuments={blDocuments}
+          medicielProducts={medicielProducts}
+          // Taux de la saisie en cours, sinon le dernier taux connu : sert à
+          // dire « ≈ 3 150 F » pour les montants à déduire (jamais à écrire en base).
+          taux={ws.taux ?? ws.tauxLast ?? null}
           onClose={(saved) => {
             setClaimsOpen(false)
             if (saved) setClaimsTick((t) => t + 1)

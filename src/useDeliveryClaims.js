@@ -1,6 +1,16 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { fetchReclamations } from './utils/reclamationsApi.js'
-import { activeClaimsForSupplier, suggestMatches, supplierKey } from './utils/reclamations.js'
+import {
+  DELAI_DECISION_JOURS,
+  activeClaimsForSupplier,
+  claimsToConfirm,
+  claimsToDeduct,
+  claimsToStock,
+  daysSince,
+  etape3Presente,
+  suggestMatches,
+  supplierKey,
+} from './utils/reclamations.js'
 
 /**
  * Les réclamations du fournisseur du BL en cours, rapprochées des lignes de
@@ -11,8 +21,13 @@ import { activeClaimsForSupplier, suggestMatches, supplierKey } from './utils/re
  * (règle react-refresh/only-export-components).
  *
  * LECTURE SEULE : il ne fait que fetchReclamations(). Les écritures
- * (événement « regle ») sont dans le panneau, après un clic et une
- * confirmation.
+ * (événements « regle » et « deduit ») sont dans le panneau, après un clic et
+ * une confirmation ; la mise en stock (« mis_en_stock ») est écrite par sa
+ * propre fenêtre (ReclamationsStock.jsx).
+ *
+ * Étape 3 : il range aussi, pour le fournisseur demandé, ce qui est prêt pour
+ * une DÉCISION (60 jours et plus, confirmé) : à déduire de cette facture, à
+ * mettre en stock, et les anciennes réclamations encore à confirmer.
  *
  * Chargé une fois au montage (le bandeau et le panneau l'appellent chacun :
  * le panneau relit donc des données fraîches à l'ouverture, ce qui est voulu
@@ -104,12 +119,47 @@ export function useDeliveryClaims({ supplierName, lines, blDocuments }) {
     return prises
   }, [allClaims, supplierName, lines, refByDocId, currentRefs])
 
+  // Étape 3 : les décisions possibles (60 jours et plus, statut « ouverte »,
+  // donc confirmées ; une « à vérifier » n'est jamais proposée). Les jours sont
+  // comptés à la date de la lecture, comme partout ailleurs dans le panneau.
+  const decisions = useMemo(() => {
+    const vide = { aDeduire: [], aMettreEnStock: [], stockSurFacture: [], aConfirmer: [] }
+    if (!allClaims) return vide
+    const jour = state.today || new Date()
+    const parId = new Map(suggestions.map((s) => [s.claim.id, s]))
+    // Chaque candidat est rendu avec son rapprochement (suggestMatches) : « ce
+    // produit réapparaît-il sur cette facture ? » sert à l'avertissement.
+    const aDeduire = claimsToDeduct(claims, supplierName, jour)
+      .map((c) => parId.get(c.id))
+      .filter(Boolean)
+    // Un « livré non facturé » retrouvé sur CETTE facture n'est pas proposé à la
+    // mise en stock : le fournisseur vient de le facturer (case « Régularisé »),
+    // l'entrer en stock le compterait deux fois.
+    const candidatsStock = claimsToStock(claims, supplierName, jour)
+    const surFacture = (c) => (parId.get(c.id)?.matches.length ?? 0) > 0
+    // Les « à vérifier » de 60 jours et plus : celles qui seraient proposées si
+    // elles étaient confirmées. Les plus récentes n'ont rien à trancher encore.
+    const aConfirmer = claimsToConfirm(claims, supplierName).filter((c) => daysSince(c.date_constat, jour) >= DELAI_DECISION_JOURS)
+    return {
+      aDeduire,
+      aMettreEnStock: candidatsStock.filter((c) => !surFacture(c)),
+      stockSurFacture: candidatsStock.filter(surFacture),
+      aConfirmer,
+    }
+  }, [allClaims, claims, suggestions, supplierName, state.today])
+
+  // La migration SQL de l'étape 3 est-elle passée ? (lu sur les lignes déjà
+  // chargées : voir etape3Presente ; null = on ne sait pas encore.)
+  const etape3 = useMemo(() => etape3Presente(allClaims), [allClaims])
+
   const loading = state.key !== reloadKey
   return {
     claims,
     suggestions,
+    ...decisions,
     unitesPrises,
     allClaims: allClaims || [],
+    etape3,
     loaded: allClaims !== null,
     loading,
     error: loading ? null : state.error,

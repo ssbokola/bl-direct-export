@@ -80,6 +80,7 @@ describe('Supabase non configuré', () => {
       () => apiNonConfigure.fetchBlLines('F1', 'S'),
       () => apiNonConfigure.searchProducts('dolip'),
       () => apiNonConfigure.fetchSupplierNames(),
+      () => apiNonConfigure.fetchLatestPrices(['3002229']),
     ]
     for (const appel of appels) {
       await assert.rejects(appel, (err) => err instanceof Error && /pas configurée/.test(err.message))
@@ -89,6 +90,7 @@ describe('Supabase non configuré', () => {
   test('cas qui ne demandent aucune requête : réponse vide, pas d’erreur', async () => {
     assert.deepEqual(await apiNonConfigure.searchProducts('d'), [])
     assert.deepEqual(await apiNonConfigure.fetchBlLines('', 'S'), [])
+    assert.deepEqual(await apiNonConfigure.fetchLatestPrices([]), {})
   })
 })
 
@@ -207,6 +209,69 @@ describe('addEvent', () => {
     assert.deepEqual(lignes, [{ reclamation_id: 9, event: 'regle', bl_reference: 'F-77', quantite: null, note: null, saisi_par: null }])
   })
 
+  test('« deduit » : le montant part dans le même insert, avec la facture sur laquelle on déduit', async () => {
+    const requetes = fauxClient((requete) => ({ data: op(requete, 'insert').args[0], error: null }))
+    await api.addEvent([12], {
+      event: 'deduit',
+      bl_reference: '260018000',
+      quantite: 2,
+      montant_eur: 4.29,
+      note: 'Déduit au règlement de la facture N° 260018000',
+      saisi_par: 'Awa',
+    })
+    assert.equal(requetes.length, 1)
+    assert.equal(requetes[0].table, 'reclamation_events')
+    assert.equal(ops(requetes[0], 'insert').length, 1)
+    assert.deepEqual(op(requetes[0], 'insert').args[0], [
+      {
+        reclamation_id: 12,
+        event: 'deduit',
+        bl_reference: '260018000',
+        quantite: 2,
+        note: 'Déduit au règlement de la facture N° 260018000',
+        saisi_par: 'Awa',
+        montant_eur: 4.29,
+      },
+    ])
+  })
+
+  test('« mis_en_stock » : la référence du fichier et les deux prix partent dans le même insert', async () => {
+    const requetes = fauxClient((requete) => ({ data: op(requete, 'insert').args[0], error: null }))
+    await api.addEvent([3, 4], { event: 'mis_en_stock', bl_reference: 'RECL261215', quantite: 20, prix_achat_fcfa: 1500, prix_vente_fcfa: '2 500' })
+    assert.equal(requetes.length, 1)
+    const lignes = op(requetes[0], 'insert').args[0]
+    assert.deepEqual(lignes.map((l) => l.reclamation_id), [3, 4])
+    assert.ok(lignes.every((l) => l.event === 'mis_en_stock' && l.bl_reference === 'RECL261215' && l.prix_achat_fcfa === 1500 && l.prix_vente_fcfa === 2500))
+  })
+
+  test('champs qui ne vont pas avec l’événement, ou manquants : refusés sans requête', async () => {
+    const requetes = fauxClient(() => ({ data: [], error: null }))
+    await assert.rejects(api.addEvent([1], { event: 'relance', montant_eur: 5 }), /qu’avec une déduction/)
+    await assert.rejects(api.addEvent([1], { event: 'regle', bl_reference: 'F', prix_achat_fcfa: 5 }), /qu’avec une mise en stock/)
+    await assert.rejects(api.addEvent([1], { event: 'deduit', bl_reference: 'F' }), /Indiquez le montant/)
+    await assert.rejects(api.addEvent([1], { event: 'deduit', montant_eur: 5 }), /numéro de la facture/)
+    await assert.rejects(api.addEvent([1], { event: 'deduit', bl_reference: 'F', montant_eur: -3 }), /n’est pas valide/)
+    await assert.rejects(api.addEvent([1], { event: 'deduit', bl_reference: 'F', montant_eur: 100000001 }), /trop grand/)
+    await assert.rejects(api.addEvent([1], { event: 'mis_en_stock' }), /référence du fichier/)
+    await assert.rejects(api.addEvent([1], { event: 'mis_en_stock', bl_reference: 'R', prix_vente_fcfa: 'abc' }), /n’est pas valide/)
+    assert.equal(requetes.length, 0)
+  })
+
+  test('sans second argument ou avec null : message clair, aucune requête', async () => {
+    const requetes = fauxClient(() => ({ data: [], error: null }))
+    await assert.rejects(api.addEvent([1]), /pas reconnu/)
+    await assert.rejects(api.addEvent([1], null), /pas reconnu/)
+    assert.equal(requetes.length, 0)
+  })
+
+  test('erreur de la base sur un événement « deduit » : message lisible', async () => {
+    fauxClient(() => ({ data: null, error: { message: 'violates check constraint "reclamation_events_event_valide"', code: '23514' } }))
+    await assert.rejects(
+      api.addEvent([1], { event: 'deduit', bl_reference: 'F', montant_eur: 5 }),
+      (err) => /Impossible d’enregistrer cette action/.test(err.message) && /refusée par la base/.test(err.message),
+    )
+  })
+
   test('événement hors liste ou id absurde : refusé sans requête', async () => {
     const requetes = fauxClient(() => ({ data: [], error: null }))
     await assert.rejects(api.addEvent([1], { event: 'supprime' }), /pas reconnu/)
@@ -239,6 +304,28 @@ describe('fetchReclamations', () => {
     const requetes = fauxClient(() => ({ data: [{ id: 1 }, { id: 2 }], error: null }))
     assert.equal((await api.fetchReclamations()).length, 2)
     assert.equal(requetes.length, 1)
+  })
+
+  test('lit TOUTES les colonnes de la vue (select *) : les colonnes de l’étape 3 passent telles quelles', async () => {
+    const ligne = {
+      id: 7,
+      date_constat: '2026-10-01',
+      statut: 'deduite',
+      date_deduit: '2026-12-15T10:00:00+00:00',
+      bl_deduit: '260018000',
+      montant_deduit_eur: 4.29,
+      date_mise_en_stock: null,
+      ref_mise_en_stock: null,
+      pa_mise_en_stock_fcfa: null,
+      pv_mise_en_stock_fcfa: null,
+    }
+    const autre = { id: 8, date_constat: '2026-10-01', statut: 'mise_en_stock', date_mise_en_stock: '2026-12-15T11:00:00+00:00', ref_mise_en_stock: 'RECL261215', pa_mise_en_stock_fcfa: 1500, pv_mise_en_stock_fcfa: 2500 }
+    const requetes = fauxClient(() => ({ data: [ligne, autre], error: null }))
+    const res = await api.fetchReclamations()
+    assert.deepEqual(op(requetes[0], 'select').args, ['*'])
+    assert.deepEqual(res, [ligne, autre])
+    assert.equal(res[0].montant_deduit_eur, 4.29)
+    assert.equal(res[1].pv_mise_en_stock_fcfa, 2500)
   })
 
   test('table vide', async () => {
@@ -334,6 +421,101 @@ describe('lectures de bl_lines', () => {
   })
 })
 
+describe('fetchLatestPrices', () => {
+  const ligneVue = (code, extra = {}) => ({
+    code_mediciel: code,
+    designation: `PRODUIT ${code}`,
+    prix_achat_fcfa: 1000,
+    prix_revient_fcfa: 1100,
+    supplier_name: 'Champeaux',
+    created_at: '2026-12-01T10:00:00+00:00',
+    ...extra,
+  })
+
+  test('liste vide, absente ou sans code utilisable → {} sans aucune requête', async () => {
+    const requetes = fauxClient(() => ({ data: [], error: null }))
+    assert.deepEqual(await api.fetchLatestPrices([]), {})
+    assert.deepEqual(await api.fetchLatestPrices(undefined), {})
+    assert.deepEqual(await api.fetchLatestPrices(null), {})
+    assert.deepEqual(await api.fetchLatestPrices('1001'), {}) // pas un tableau
+    assert.deepEqual(await api.fetchLatestPrices(['', '   ', null, undefined]), {})
+    assert.equal(requetes.length, 0)
+  })
+
+  test('une requête sur la vue latest_product_prices, colonnes demandées, filtre .in sur le code', async () => {
+    const requetes = fauxClient((requete) => ({ data: op(requete, 'in').args[1].map((c) => ligneVue(c)), error: null }))
+    const res = await api.fetchLatestPrices(['3002229', '1001'])
+    assert.equal(requetes.length, 1)
+    assert.equal(requetes[0].table, 'latest_product_prices')
+    assert.deepEqual(op(requetes[0], 'select').args, ['code_mediciel, designation, prix_achat_fcfa, prix_revient_fcfa, supplier_name, created_at'])
+    assert.deepEqual(op(requetes[0], 'in').args, ['code_mediciel', ['3002229', '1001']])
+    assert.deepEqual(Object.keys(res).sort(), ['1001', '3002229'])
+    assert.deepEqual(res['3002229'], ligneVue('3002229'))
+  })
+
+  test('paquets de 100 codes, codes dédoublonnés et nettoyés (texte, nombre, espaces, vides)', async () => {
+    const codes = Array.from({ length: 230 }, (_, i) => String(1000 + i))
+    const entree = [...codes, ' 1000 ', 1000, '1001', '', '  ', null, undefined, 1230]
+    const requetes = fauxClient((requete) => ({ data: op(requete, 'in').args[1].map((c) => ligneVue(c)), error: null }))
+    const res = await api.fetchLatestPrices(entree)
+    assert.equal(requetes.length, 3)
+    const paquets = requetes.map((r) => op(r, 'in').args[1])
+    assert.deepEqual(paquets.map((p) => p.length), [100, 100, 31]) // 230 + le code 1230 = 231 codes distincts
+    assert.deepEqual(paquets.flat(), [...codes, '1230'])
+    assert.ok(requetes.every((r) => r.table === 'latest_product_prices' && op(r, 'in').args[0] === 'code_mediciel'))
+    assert.equal(Object.keys(res).length, 231)
+  })
+
+  test('un code jamais acheté est simplement absent du résultat', async () => {
+    fauxClient(() => ({ data: [ligneVue('1001')], error: null }))
+    const res = await api.fetchLatestPrices(['1001', '2002'])
+    assert.deepEqual(Object.keys(res), ['1001'])
+    assert.equal(res['2002'], undefined)
+  })
+
+  test('clé = code nettoyé ; lignes sans code ignorées ; réponse vide ou nulle', async () => {
+    fauxClient(() => ({ data: [ligneVue(' 1001 '), ligneVue(null), ligneVue(''), null], error: null }))
+    assert.deepEqual(Object.keys(await api.fetchLatestPrices(['1001'])), ['1001'])
+    fauxClient(() => ({ data: null, error: null }))
+    assert.deepEqual(await api.fetchLatestPrices(['1001']), {})
+  })
+
+  test('un code « __proto__ » ne détourne pas l’objet renvoyé', async () => {
+    fauxClient(() => ({ data: [ligneVue('__proto__')], error: null }))
+    const res = await api.fetchLatestPrices(['__proto__'])
+    assert.equal(Object.getPrototypeOf(res), Object.prototype)
+    assert.ok(Object.hasOwn(res, '__proto__'))
+    assert.equal(res.toString, Object.prototype.toString)
+  })
+
+  test('erreur Supabase : message lisible avec le détail', async () => {
+    fauxClient(() => ({ data: null, error: { message: 'boom' } }))
+    await assert.rejects(api.fetchLatestPrices(['1001']), /Impossible de lire les derniers prix connus : boom/)
+    fauxClient(() => ({ data: null, error: { message: 'relation "latest_product_prices" does not exist', code: '42P01' } }))
+    await assert.rejects(api.fetchLatestPrices(['1001']), /n’existe pas encore/)
+  })
+
+  test('réseau coupé : message lisible', async () => {
+    fauxClient(() => {
+      throw new TypeError('Failed to fetch')
+    })
+    await assert.rejects(api.fetchLatestPrices(['1001']), /ne répond pas/)
+  })
+
+  test('erreur sur un paquet : toute la lecture échoue (jamais un résultat partiel)', async () => {
+    const codes = Array.from({ length: 150 }, (_, i) => String(i + 1))
+    const requetes = fauxClient((requete, n) => (n === 2 ? { data: null, error: { message: 'timeout' } } : { data: op(requete, 'in').args[1].map((c) => ligneVue(c)), error: null }))
+    await assert.rejects(api.fetchLatestPrices(codes), /ne répond pas/)
+    assert.equal(requetes.length, 2)
+  })
+
+  test('lecture seule : uniquement select + in', async () => {
+    const requetes = fauxClient(() => ({ data: [], error: null }))
+    await api.fetchLatestPrices(Array.from({ length: 120 }, (_, i) => String(i)))
+    assert.deepEqual([...new Set(nomsOps(requetes))].sort(), ['in', 'select'])
+  })
+})
+
 describe('append-only : aucune modification ni suppression', () => {
   test('aucun update / delete / upsert dans tout ce que l’API envoie', async () => {
     const requetes = fauxClient((requete) => {
@@ -345,6 +527,9 @@ describe('append-only : aucune modification ni suppression', () => {
     await api.createReclamation({ supplier_name: 'A', bl_reference: 'F1', designation: 'X', quantite: 1, type: 'facture_non_livre' })
     await api.createConfusion({ facture: { designation: 'A', quantite: 1 }, livre: { designation: 'B', quantite: 1 }, common: { supplier_name: 'S', bl_reference: 'F1' } })
     for (const event of ['relance', 'confirme', 'regle', 'annule']) await api.addEvent([1, 2], { event })
+    await api.addEvent([1, 2], { event: 'deduit', bl_reference: 'F-9', montant_eur: 4.29 })
+    await api.addEvent([1, 2], { event: 'mis_en_stock', bl_reference: 'RECL261215', prix_achat_fcfa: 1500, prix_vente_fcfa: 2500 })
+    await api.fetchLatestPrices(['1001', '1002'])
     await api.fetchRecentBls()
     await api.fetchBlLines('F1', 'S')
     await api.searchProducts('doli')

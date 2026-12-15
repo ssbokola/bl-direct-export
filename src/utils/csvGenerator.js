@@ -1,5 +1,13 @@
 import * as XLSX from 'xlsx'
-import { TYPE_LABELS, confusionNote, daysSince, formatDateFr } from './reclamations.js'
+import {
+  TYPE_LABELS,
+  confusionNote,
+  daysSince,
+  deductionAmount,
+  deductionTotals,
+  formatDateFr,
+  parseNombreSaisi,
+} from './reclamations.js'
 
 /**
  * Generate Mediciel-compatible XLSX content.
@@ -230,6 +238,68 @@ export function generateReclamationsXlsxBlob(claims, meta = {}) {
 
   const wb = XLSX.utils.book_new()
   XLSX.utils.book_append_sheet(wb, ws, 'Réclamations')
+
+  const data = XLSX.write(wb, { bookType: 'xlsx', type: 'array' })
+  return new Blob([data], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })
+}
+
+/**
+ * Le détail d'une déduction à faire sur la facture suivante d'un fournisseur :
+ * les produits facturés non livrés dont on déduit le montant au règlement de
+ * cette facture. Fichier INTERNE pour la comptable : il contient les PRIX, il
+ * ne s'envoie pas au fournisseur (contrairement à generateReclamationsXlsxBlob).
+ *
+ * items = [{ claim, unitPriceEur? }] (le prix saisi prime sur celui de la
+ * réclamation) ; meta = { supplier, blReference, date, taux } où `taux` est le
+ * nombre de FCFA pour 1 € (sans lui, pas de total en FCFA) ; `meta.proposition`
+ * (true) ajoute la mention « rien n'est enregistré » (liste préparée avant la
+ * décision) ; `meta.today` (facultatif) fixe le jour de la date par défaut (tests).
+ * Les lignes sans prix sont listées, sans montant, et comptées à part.
+ */
+export function generateDeductionXlsxBlob(items, meta = {}) {
+  const liste = (items || []).filter((it) => it && it.claim)
+  // Les plus anciennes d'abord ; à date égale, l'ordre de saisie.
+  const lignes = [...liste].sort(
+    (a, b) =>
+      String(a.claim.date_constat ?? '').slice(0, 10).localeCompare(String(b.claim.date_constat ?? '').slice(0, 10)) ||
+      (Number(a.claim.id) || 0) - (Number(b.claim.id) || 0),
+  )
+  const totaux = deductionTotals(lignes, meta.taux)
+  const taux = parseNombreSaisi(meta.taux)
+
+  const info = [
+    ['Fournisseur', meta.supplier || ''],
+    ['Facture sur laquelle on déduit', meta.blReference || ''],
+    ['Date', meta.date || formatDateFr(meta.today || new Date())],
+    ['Usage', 'Document interne (comptabilité) : ne pas envoyer au fournisseur'],
+  ]
+  // Liste préparée AVANT l'enregistrement : rien n'est décidé, la comptable ne
+  // doit pas déduire ces montants tant que la décision n'est pas enregistrée.
+  if (meta.proposition) info.push(['Statut', 'Proposition, rien d’enregistré : ne déduire qu’avec l’accord du titulaire'])
+  if (taux !== null && taux > 0) info.push(['Taux (1 € en FCFA)', taux])
+  if (totaux.nbSansPrix > 0) info.push(['Lignes sans prix (non comptées)', totaux.nbSansPrix])
+  info.push([])
+
+  const header = ['Quantité', 'Désignation', 'Facture d’origine', 'Constaté le', 'Prix unitaire € HT', 'Montant € HT']
+  const rows = lignes.map(({ claim, unitPriceEur }) => {
+    const d = deductionAmount(claim, unitPriceEur)
+    return [
+      claim.quantite,
+      claim.designation,
+      claim.bl_reference || '',
+      formatDateFr(claim.date_constat),
+      d.unitPriceEur === null ? '' : d.unitPriceEur,
+      d.montantEur === null ? '' : d.montantEur,
+    ]
+  })
+  const total = [['TOTAL', '', '', '', '', totaux.montantEur]]
+  if (totaux.montantFcfa !== null) total.push(['TOTAL en FCFA (au taux ci-dessus)', '', '', '', '', totaux.montantFcfa])
+
+  const ws = XLSX.utils.aoa_to_sheet([...info, header, ...rows, ...total])
+  ws['!cols'] = [{ wch: 10 }, { wch: 50 }, { wch: 20 }, { wch: 13 }, { wch: 18 }, { wch: 14 }]
+
+  const wb = XLSX.utils.book_new()
+  XLSX.utils.book_append_sheet(wb, ws, 'Déductions')
 
   const data = XLSX.write(wb, { bookType: 'xlsx', type: 'array' })
   return new Blob([data], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })
