@@ -20,6 +20,7 @@ export function HomeScreen({
   onOpenArchive,
   onOpenSuppliers,
   onOpenEstimate,
+  onOpenReclamations,
   supabaseStatus,
 }) {
   const kicker = {
@@ -32,9 +33,11 @@ export function HomeScreen({
   return (
     <div style={{ height: '100vh', overflowY: 'auto', background: 'var(--color-bg)', color: 'var(--color-text)' }}>
       <div style={{ maxWidth: 920, padding: '64px 40px 80px' }}>
-        <header style={{ display: 'flex', alignItems: 'center', gap: 16, marginBottom: 52 }}>
+        {/* flexWrap : sur téléphone, les trois boutons ne tiennent pas sur la ligne
+            du logo ; sans retour à la ligne, « Réclamations → » sortait de l'écran. */}
+        <header style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '12px 16px', marginBottom: 52 }}>
           <img src="/kemet-logo.svg" alt="Kemet Services" style={{ height: 52, width: 'auto', flex: 'none' }} />
-          <div style={{ flex: 1 }}>
+          <div style={{ flex: '1 1 160px', minWidth: 0 }}>
             <div style={{ fontFamily: 'var(--font-heading)', fontSize: 14, lineHeight: 1.2 }}>BL France</div>
             <div style={{ fontSize: 11, color: 'var(--color-neutral-500)', lineHeight: 1.2 }}>
               Kemet Services · Ph. Saint Clément
@@ -45,6 +48,9 @@ export function HomeScreen({
           )}
           {onOpenSuppliers && (
             <SecondaryButton onClick={onOpenSuppliers}>Fiabilité fournisseurs →</SecondaryButton>
+          )}
+          {onOpenReclamations && (
+            <SecondaryButton onClick={onOpenReclamations}>Réclamations →</SecondaryButton>
           )}
         </header>
 

@@ -4,6 +4,7 @@ import { ArchiveScreen } from './components/ExportScreen.jsx'
 import { HomeScreen } from './components/HomeScreen.jsx'
 import ImportScreen from './components/ImportScreen.jsx'
 import { OrderEstimate } from './components/OrderEstimate.jsx'
+import { Reclamations } from './components/Reclamations.jsx'
 import { makeEmptyDocument } from './blDocument.js'
 import { SupplierReliability } from './components/SupplierReliability.jsx'
 import { fmtF } from './blConstants.js'
@@ -38,7 +39,7 @@ function makeInitialImportData() {
  * React plutôt que par un resetBl() à maintenir à la main).
  */
 export default function App() {
-  const [screen, setScreen] = useState('landing') // 'landing' | 'import' | 'bl' | 'archive'
+  const [screen, setScreen] = useState('landing') // 'landing' | 'import' | 'bl' | 'archive' | 'suppliers' | 'estimate' | 'reclamations'
   const [importData, setImportData] = useState(makeInitialImportData)
   const [workData, setWorkData] = useState(null)
   const [sessionId, setSessionId] = useState(0)
@@ -140,6 +141,10 @@ export default function App() {
     content = <OrderEstimate onClose={() => setScreen('landing')} supabaseStatus={supabaseStatus} />
   }
 
+  if (!content && screen === 'reclamations') {
+    content = <Reclamations onClose={() => setScreen('landing')} supabaseStatus={supabaseStatus} />
+  }
+
   if (!content && screen === 'import') {
     content = (
       <ImportScreen
@@ -185,6 +190,7 @@ export default function App() {
         onOpenArchive={(id) => { setViewing(id); setScreen('archive') }}
         onOpenSuppliers={() => setScreen('suppliers')}
         onOpenEstimate={() => setScreen('estimate')}
+        onOpenReclamations={() => setScreen('reclamations')}
         supabaseStatus={supabaseStatus}
       />
     )

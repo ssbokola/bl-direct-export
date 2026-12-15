@@ -1,4 +1,5 @@
 import * as XLSX from 'xlsx'
+import { TYPE_LABELS, confusionNote, daysSince, formatDateFr } from './reclamations.js'
 
 /**
  * Generate Mediciel-compatible XLSX content.
@@ -175,6 +176,60 @@ export function generateEstimateXlsxBlob(lines, summary, meta) {
   ws['!cols'] = [{ wch: 46 }, { wch: 6 }, { wch: 16 }, { wch: 16 }, { wch: 12 }, { wch: 13 }, { wch: 12 }, { wch: 12 }]
   const wb = XLSX.utils.book_new()
   XLSX.utils.book_append_sheet(wb, ws, 'Estimation')
+
+  const data = XLSX.write(wb, { bookType: 'xlsx', type: 'array' })
+  return new Blob([data], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })
+}
+
+/**
+ * La liste des réclamations à envoyer au fournisseur (en complément du
+ * message WhatsApp, pour qu'il retrouve chaque ligne dans un tableau).
+ * Désignation, quantité, facture, ancienneté — SANS prix : le fournisseur n'a
+ * pas à voir nos montants (voir reclamations.js pour la logique).
+ *
+ * meta = { supplierName, date } ; `meta.today` (facultatif) fixe le jour de
+ * calcul des « jours écoulés » (tests).
+ */
+export function generateReclamationsXlsxBlob(claims, meta = {}) {
+  const ordreTypes = ['facture_non_livre', 'livre_non_facture']
+  const rang = (c) => {
+    const i = ordreTypes.indexOf(c.type)
+    return i === -1 ? ordreTypes.length : i
+  }
+  // Facturé non livré d'abord, puis livré non facturé ; les plus anciennes en tête.
+  const lignes = [...claims].sort(
+    (a, b) =>
+      rang(a) - rang(b) ||
+      String(a.date_constat ?? '').localeCompare(String(b.date_constat ?? '')) ||
+      (Number(a.id) || 0) - (Number(b.id) || 0),
+  )
+  const today = meta.today || new Date()
+
+  const info = [
+    ['Fournisseur', meta.supplierName || ''],
+    ['Établi le', meta.date || formatDateFr(today)],
+    ['Nombre de lignes', String(lignes.length)],
+    [],
+  ]
+  const header = ['Type', 'Désignation', 'Quantité', 'Facture / BL', 'Constaté le', 'Jours écoulés', 'Relances', 'Note']
+  const rows = lignes.map((c) => [
+    TYPE_LABELS[c.type] || c.type || '',
+    c.designation,
+    c.quantite,
+    c.bl_reference || '',
+    formatDateFr(c.date_constat),
+    daysSince(c.date_constat, today),
+    c.nb_relances || 0,
+    // La confusion est dite dans la note : le fournisseur y voit le produit
+    // avec lequel il a confondu, sans colonne de plus.
+    [confusionNote(c, lignes), c.note].filter(Boolean).join(' — '),
+  ])
+
+  const ws = XLSX.utils.aoa_to_sheet([...info, header, ...rows])
+  ws['!cols'] = [{ wch: 18 }, { wch: 50 }, { wch: 10 }, { wch: 18 }, { wch: 13 }, { wch: 14 }, { wch: 10 }, { wch: 40 }]
+
+  const wb = XLSX.utils.book_new()
+  XLSX.utils.book_append_sheet(wb, ws, 'Réclamations')
 
   const data = XLSX.write(wb, { bookType: 'xlsx', type: 'array' })
   return new Blob([data], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })
