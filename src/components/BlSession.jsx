@@ -13,6 +13,7 @@ import { useAwayDetection } from '../useAwayDetection.js'
 import { scrollToRow } from '../scrollToRow.js'
 import { DecisionPanel, ErrorBanner, RowSearch, SideRail, WorkHeader } from './Workspace'
 import { WorkRow, WorkTable } from './WorkTable'
+import { ReclamationsAtDelivery, ReclamationsBanner } from './ReclamationsAtDelivery'
 import { buildSearchIndex, searchMediciel } from '../utils/matching.js'
 
 /**
@@ -49,6 +50,13 @@ export default function BlSession({
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [firstRow, setFirstRow] = useState(0)
   const [downloaded, setDownloaded] = useState({})
+  // Réclamations fournisseur (étape 2 du suivi) : le panneau s'ouvre PAR-DESSUS
+  // le plan de travail, sans jamais changer d'écran dans App.jsx (ce qui
+  // démonterait cette session et perdrait le travail). `claimsTick` change
+  // quand le panneau a enregistré quelque chose : le bandeau relit alors ses
+  // chiffres (refreshKey), sans être remonté, pour garder le focus clavier.
+  const [claimsOpen, setClaimsOpen] = useState(false)
+  const [claimsTick, setClaimsTick] = useState(0)
   usePaletteShortcut(setPaletteOpen)
   const { away, dismiss: dismissAway } = useAwayDetection(ws.step === 2)
 
@@ -62,6 +70,9 @@ export default function BlSession({
         if (e.key === 'Escape') ws.setExpanded(null)
         return
       }
+      // Entrée sur le bouton du bandeau des réclamations : c'est son clic, pas
+      // l'ouverture de la recherche de la ligne sélectionnée.
+      if (e.key === 'Enter' && e.target instanceof HTMLElement && e.target.closest('[data-claims-open]')) return
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault()
         const pos = ws.visible.findIndex((l) => l.idx === ws.selected)
@@ -422,6 +433,13 @@ export default function BlSession({
           })}
         >
           <StepHint step={ws.step} />
+          <ReclamationsBanner
+            refreshKey={claimsTick}
+            supplierName={supplierName}
+            lines={ws.lines}
+            blDocuments={blDocuments}
+            onOpen={() => setClaimsOpen(true)}
+          />
           {ws.step === 2 && (
             <DecisionPanel
               pending={pending.all}
@@ -450,6 +468,17 @@ export default function BlSession({
       </div>
 
       {paletteOpen && <CommandPalette onClose={() => setPaletteOpen(false)} commands={commands} />}
+      {claimsOpen && (
+        <ReclamationsAtDelivery
+          supplierName={supplierName}
+          lines={ws.lines}
+          blDocuments={blDocuments}
+          onClose={(saved) => {
+            setClaimsOpen(false)
+            if (saved) setClaimsTick((t) => t + 1)
+          }}
+        />
+      )}
     </div>
   )
 }

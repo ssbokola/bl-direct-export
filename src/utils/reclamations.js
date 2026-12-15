@@ -736,3 +736,278 @@ export function dedupeBlLines(rows) {
   }
   return lignes
 }
+
+/* ------------------------------------------------------------------ */
+/* Étape 2 : à l'ouverture de la facture suivante du même fournisseur   */
+/* ------------------------------------------------------------------ */
+
+// Livrés non facturés d'abord (c'est ce qu'on cherche SUR la facture), puis
+// facturés non livrés (ce qu'on coche au déballage).
+const RANG_TYPE = { livre_non_facture: 0, facture_non_livre: 1 }
+const rangType = (c) => (Object.hasOwn(RANG_TYPE, c?.type) ? RANG_TYPE[c.type] : 2)
+
+/**
+ * Les réclamations ACTIVES (ouvertes + à vérifier) d'un fournisseur, dans
+ * l'ordre où la chargée les traite : livrés non facturés d'abord, puis
+ * facturés non livrés ; dans chaque groupe, les plus anciennes d'abord.
+ * Le nom est comparé comme partout ailleurs (sans casse, sans accents,
+ * espaces réduits). Sans nom : liste vide, on ne montre pas celles de X
+ * quand on travaille sur Y.
+ */
+export function activeClaimsForSupplier(claims, supplierName) {
+  const cle = supplierKey(supplierName)
+  if (!cle) return []
+  return (claims || [])
+    .filter((c) => isActive(c) && supplierKey(c.supplier_name) === cle)
+    .sort((a, b) => rangType(a) - rangType(b) || parDateConstat(a, b))
+}
+
+/**
+ * Les AUTRES fournisseurs qui ont des réclamations actives, par ordre
+ * alphabétique : sert quand le nom lu sur le BL n'est pas celui saisi dans la
+ * réclamation (« PHARMACIE DE CHAMPEAUX » sur le BL, « Champeaux » saisi) :
+ * la chargée peut alors choisir le bon fournisseur dans une liste.
+ */
+export function otherSuppliersWithActiveClaims(claims, supplierName) {
+  const cle = supplierKey(supplierName)
+  const autres = (claims || []).filter((c) => {
+    if (!isActive(c)) return false
+    const k = supplierKey(c.supplier_name)
+    return k !== '' && k !== cle
+  })
+  return groupBySupplier(autres).map((g) => ({ supplier: g.supplier, count: g.claims.length }))
+}
+
+// Désignation comparable : majuscules, sans accents, ponctuation et espaces
+// multiples réduits à un seul espace. RIEN d'autre : « 50MG » et « 15MG », ou
+// « B/30 » et « B/28 » restent deux produits (un faux rapprochement sur un
+// dosage ou un conditionnement est pire que pas de rapprochement).
+function cleLibelle(v) {
+  return String(v ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim()
+}
+
+// CIP : les chiffres seulement (un CIP saisi « 3400 9300 12345 » ou
+// « 3400930012345 » est le même).
+const cleCip = (v) => String(v ?? '').replace(/\D/g, '')
+
+// Référence de facture comparable : sans espaces, en majuscules.
+const cleReference = (v) => String(v ?? '').replace(/\s+/g, '').toUpperCase()
+
+// Quantité d'une ligne du BL : absente, illisible (NaN), nulle ou négative
+// (avoir) → 0. Ces lignes restent rapprochées (le produit EST sur la facture)
+// mais n'apportent aucune unité à la somme : une quantité inconnue ne doit
+// jamais faire passer une réclamation pour réglée.
+function quantiteLigne(v) {
+  const n = versNombre(v)
+  return n !== null && Number.isFinite(n) && n > 0 ? n : 0
+}
+
+// Quantité réclamée : nombre > 0, sinon null (jamais de comparaison avec NaN).
+function quantiteReclamee(claim) {
+  const n = versNombre(claim?.quantite)
+  return n !== null && Number.isFinite(n) && n > 0 ? n : null
+}
+
+const arrondi3 = (n) => Math.round(n * 1000) / 1000
+
+// Statuts du plan de travail où le produit Médiciel d'une ligne (`code`, `med`)
+// a été CONFIRMÉ par la chargée : « validated » (« Accepter les auto » ou
+// reprise) et « manual » (choisi ou confirmé à la main). Tant que la ligne est
+// « auto », « seen » ou « warning », `code` et `med` ne sont qu'une
+// PROPOSITION du matcher, qui propose volontiers le même médicament à un autre
+// dosage (ALEPSAL 15 → ALEPSAL 50) ou conditionnement (B/30 → B/28) : s'y fier
+// ferait un faux rapprochement « même code » et une fausse pré-coche, sur un
+// enregistrement définitif. Le CIP et le libellé imprimés sur le BL, eux, ne
+// dépendent pas de ce statut.
+const STATUTS_CONFIRMES = new Set(['validated', 'manual'])
+
+// Quantité commandée d'une ligne, seulement si un bon de commande la couvrait
+// (sinon null : on ne sait pas). 0 est une vraie valeur (rien commandé).
+function quantiteCommandee(line) {
+  if (line?.hasOrderDoc !== true) return null
+  const n = versNombre(line.qtyCommandee)
+  return n !== null && Number.isFinite(n) && n >= 0 ? n : null
+}
+
+// Référence de la facture à laquelle appartient une ligne : celle de son BL
+// (refByDocId[blDocId]), sinon la première de la livraison en cours.
+function referenceDeLigne(line, refByDocId, currentRefs) {
+  const id = line?.blDocId
+  if (id !== null && id !== undefined && refByDocId && Object.hasOwn(refByDocId, id)) {
+    const ref = String(refByDocId[id] ?? '').trim()
+    if (ref) return ref
+  }
+  return Array.isArray(currentRefs) ? String(currentRefs[0] ?? '').trim() : ''
+}
+
+/**
+ * Rapproche chaque réclamation des lignes de la facture en cours. Un élément
+ * par réclamation fournie, dans le même ordre :
+ *   { claim, matches: [{ lineIdx, label, qty, by, blReference }],
+ *     qtyFound, partial, refacture }
+ *
+ * Rapprochement EXACT, jamais flou ; par ordre de priorité, une ligne ne
+ * comptant qu'une fois :
+ *   'code'    : code Médiciel identique (à l'espace près) ;
+ *   'cip'     : mêmes chiffres de CIP ;
+ *   'libelle' : désignation identique après normalisation (cleLibelle), sur
+ *               le libellé du BL ou sur la désignation Médiciel de la ligne.
+ * Sont ignorées : les lignes exclues, et celles de la facture d'ORIGINE de la
+ * réclamation (même référence) — le produit s'y trouve forcément, ce n'est
+ * pas la facture suivante.
+ *
+ * Le code et la désignation MÉDICIEL d'une ligne ne comptent que si la ligne
+ * est confirmée (statut « validated » ou « manual ») : avant, c'est une simple
+ * proposition du matcher, parfois à un autre dosage. Le CIP et le libellé
+ * imprimés sur le BL servent dans tous les cas.
+ *
+ * `qty` d'un rapprochement vaut 0 si la quantité de la ligne est absente,
+ * illisible ou négative. `commande` (présent seulement si un bon de commande
+ * couvrait la ligne) : la quantité commandée. `refacture` (facturé non livré seulement) : le
+ * produit figure de nouveau sur cette facture, donc risque de double
+ * facturation — c'est un avertissement, pas une conclusion.
+ *
+ * Chaque réclamation est rapprochée INDÉPENDAMMENT : deux réclamations du même
+ * produit se partagent les mêmes lignes (c'est à l'écran de le faire voir).
+ */
+export function suggestMatches(claims, lines, options) {
+  const { refByDocId, currentRefs } = options || {}
+
+  // Calculé une fois par ligne (réclamations × lignes comparaisons ensuite).
+  const preparees = (lines || [])
+    .map((line, position) => ({ line, position }))
+    .filter(({ line }) => line && line.status !== 'excluded')
+    .map(({ line, position }) => {
+      const ref = referenceDeLigne(line, refByDocId, currentRefs)
+      // Produit Médiciel non confirmé : ni son code ni sa désignation ne servent.
+      const confirme = STATUTS_CONFIRMES.has(line.status)
+      return {
+        idx: Number.isFinite(line.idx) ? line.idx : position,
+        label: String(line.label || line.med || ''),
+        code: confirme ? String(line.code ?? '').trim() : '',
+        cip: cleCip(line.cip),
+        libelles: [cleLibelle(line.label), confirme ? cleLibelle(line.med) : ''],
+        qty: quantiteLigne(line.qty),
+        commande: quantiteCommandee(line),
+        ref,
+        refCle: cleReference(ref),
+      }
+    })
+
+  return (claims || []).filter(Boolean).map((claim) => {
+    const code = String(claim.code_mediciel ?? '').trim()
+    const cip = cleCip(claim.cip)
+    const libelle = cleLibelle(claim.designation)
+    const origine = cleReference(claim.bl_reference)
+
+    const matches = []
+    for (const l of preparees) {
+      if (origine && l.refCle === origine) continue
+      let by = null
+      if (code && l.code === code) by = 'code'
+      else if (cip && l.cip === cip) by = 'cip'
+      else if (libelle && l.libelles.includes(libelle)) by = 'libelle'
+      if (by) {
+        const m = { lineIdx: l.idx, label: l.label, qty: l.qty, by, blReference: l.ref }
+        // Seulement si un bon de commande couvrait la ligne : voir preselectSuggestion.
+        if (l.commande !== null) m.commande = l.commande
+        matches.push(m)
+      }
+    }
+
+    const qtyFound = arrondi3(matches.reduce((somme, m) => somme + m.qty, 0))
+    const quantite = quantiteReclamee(claim)
+    return {
+      claim,
+      matches,
+      qtyFound,
+      partial: qtyFound > 0 && quantite !== null && qtyFound < quantite,
+      refacture: claim.type === 'facture_non_livre' && matches.length > 0,
+    }
+  })
+}
+
+/**
+ * La case « Régularisé » est-elle pré-cochée ? Seulement pour un livré non
+ * facturé retrouvé par son code ou son CIP (identifiants, pas un nom), en
+ * quantité complète. Un rapprochement par libellé seul n'est JAMAIS pré-coché :
+ * la chargée le coche elle-même si elle est d'accord. (Un rapprochement par
+ * code n'existe que sur une ligne confirmée : voir suggestMatches.)
+ *
+ * Quand un bon de commande couvrait la ligne, les unités COMMANDÉES ne comptent
+ * pas : la pharmacie a pu recommander le produit sur cette livraison, et il est
+ * alors facturé normalement sans que l'ancien manque soit régularisé.
+ */
+export function preselectSuggestion(match) {
+  const claim = match?.claim
+  if (claim?.type !== 'livre_non_facture') return false
+  const quantite = quantiteReclamee(claim)
+  if (quantite === null) return false
+  const rapproches = match.matches || []
+  const parIdentifiant = rapproches.some((m) => m?.by === 'code' || m?.by === 'cip')
+  if (!parIdentifiant || match.partial) return false
+  const horsCommande = rapproches.reduce((somme, m) => {
+    const qty = Number(m?.qty) || 0
+    const commande = Number(m?.commande)
+    return somme + (m?.commande !== undefined && m?.commande !== null && Number.isFinite(commande) ? Math.max(0, qty - commande) : qty)
+  }, 0)
+  return arrondi3(horsCommande) >= quantite
+}
+
+// Quantité d'un événement : positive et dans les bornes de la base, sinon
+// null (inconnue) plutôt qu'une valeur que la base refuserait.
+const quantiteEvenement = (n) => (Number.isFinite(n) && n > 0 && n <= LIMITES.quantite ? n : null)
+
+/**
+ * L'événement « réglée » à ajouter pour une réclamation (à passer à
+ * addEvent([reclamationId], payload)).
+ *   mode 'facture' : retrouvé sur la facture, suggestion confirmée ; quantité
+ *                    = ce qui a été retrouvé, JAMAIS plus que la réclamation
+ *                    (une ligne de facture de 20 unités ne régularise pas 20
+ *                    unités pour une réclamation de 1 ; null si on ne connaît
+ *                    pas la quantité) ;
+ *   mode 'recu'    : coché au déballage ; quantité = celle de la réclamation.
+ *                    Si le produit figure aussi sur la facture (risque de
+ *                    double facturation), la note le garde en mémoire : une
+ *                    fois réglée, la réclamation ne l'affiche plus nulle part.
+ * Référence, note et nom sont tronqués aux limites de la base plutôt que
+ * refusés : un nom de facture trop long ne doit pas empêcher de régulariser.
+ */
+export function buildRegleEvent(match, options) {
+  const { blReference, saisiPar, mode } = options || {}
+  if (mode !== 'facture' && mode !== 'recu') {
+    throw new Error(`buildRegleEvent : mode inconnu (« ${mode} »), attendu « facture » ou « recu ».`)
+  }
+  const claim = match?.claim
+  const ref = String(blReference ?? '').trim().slice(0, LIMITES.bl_reference)
+  const facture = ref ? ` N° ${ref}` : ''
+  const avertissement =
+    mode === 'recu' && match?.refacture === true
+      ? ' — attention : ce produit figure aussi sur cette facture, double facturation possible à vérifier'
+      : ''
+  const note =
+    mode === 'facture'
+      ? `Retrouvé sur la facture${facture} (suggestion confirmée)`
+      : `Reçu à la livraison de la facture${facture} (coché au déballage)${avertissement}`
+  const demandee = quantiteReclamee(claim)
+  const retrouvee = Number(match?.qtyFound)
+  const quantite =
+    mode === 'facture'
+      ? quantiteEvenement(demandee !== null && Number.isFinite(retrouvee) ? Math.min(retrouvee, demandee) : retrouvee)
+      : quantiteEvenement(demandee)
+  return {
+    reclamationId: claim?.id ?? null,
+    payload: {
+      event: 'regle',
+      bl_reference: ref || null,
+      quantite,
+      note: note.slice(0, LIMITES.note),
+      saisi_par: String(saisiPar ?? '').trim().slice(0, LIMITES.saisi_par) || null,
+    },
+  }
+}

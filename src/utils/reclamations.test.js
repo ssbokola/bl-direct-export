@@ -11,9 +11,11 @@ import {
   STATUT_LABELS,
   TYPE_HINTS,
   TYPE_LABELS,
+  activeClaimsForSupplier,
   buildClaimRow,
   buildConfusionRows,
   buildEventRows,
+  buildRegleEvent,
   MSG_CONFUSION_IDENTIQUE,
   buildWhatsappMessage,
   canonicalSupplierName,
@@ -30,7 +32,10 @@ import {
   montantEur,
   newUuid,
   normalizeClaimInput,
+  otherSuppliersWithActiveClaims,
+  preselectSuggestion,
   sameProduct,
+  suggestMatches,
   summarize,
   supplierKey,
   urgency,
@@ -913,5 +918,763 @@ describe('generateReclamationsXlsxBlob', () => {
     const copie = entree.map((c) => c.id)
     generateReclamationsXlsxBlob(entree, { supplierName: 'X', today: TODAY })
     assert.deepEqual(entree.map((c) => c.id), copie)
+  })
+})
+
+/* ------------------------------------------------------------------ */
+/* Étape 2 : facture suivante du même fournisseur                      */
+/* ------------------------------------------------------------------ */
+
+// Une ligne de travail du plan de travail (voir workspaceAdapters.js).
+let seqLigne = 0
+function ligne(over = {}) {
+  const idx = seqLigne
+  seqLigne += 1
+  return {
+    idx,
+    blDocId: 'doc-suivant',
+    cip: '',
+    label: `PRODUIT SANS RAPPORT ${idx}`,
+    med: null,
+    code: null,
+    qty: 1,
+    eur: 2,
+    // Un statut qui existe vraiment dans l'appli (auto | seen | warning | error |
+    // validated | manual | excluded) : « validated » = produit Médiciel confirmé.
+    status: 'validated',
+    ...over,
+  }
+}
+
+const REFS = { refByDocId: { 'doc-suivant': 'F-2002' }, currentRefs: ['F-2002'] }
+
+// Le rapprochement d'UNE réclamation avec les lignes données.
+function rapprocher(claimOver, lignes, options = REFS) {
+  return suggestMatches([claim(claimOver)], lignes, options)[0]
+}
+
+describe('suggestMatches : les trois critères', () => {
+  test('par code Médiciel (espaces autour ignorés), même si le libellé diffère', () => {
+    const r = rapprocher({ code_mediciel: '12345' }, [ligne({ code: ' 12345 ', label: 'AUTRE NOM SUR LE BL', qty: 3 })])
+    assert.equal(r.matches.length, 1)
+    assert.equal(r.matches[0].by, 'code')
+    assert.equal(r.matches[0].qty, 3)
+    assert.equal(r.qtyFound, 3)
+  })
+
+  test('par CIP : chiffres seulement, espaces et séparateurs ignorés', () => {
+    const r = rapprocher({ cip: '3400 9300 12345' }, [ligne({ cip: '3400930012345' })])
+    assert.equal(r.matches[0].by, 'cip')
+    const r2 = rapprocher({ cip: '3400930012345' }, [ligne({ cip: '3400-9300-12345' })])
+    assert.equal(r2.matches[0].by, 'cip')
+  })
+
+  test('par libellé : même désignation malgré casse, accents, ponctuation, espaces', () => {
+    const r = rapprocher({ designation: 'Doliprané 1000 mg cpr B/8' }, [ligne({ label: 'DOLIPRANE  1000 MG CPR B/8.' })])
+    assert.equal(r.matches.length, 1)
+    assert.equal(r.matches[0].by, 'libelle')
+    assert.equal(r.matches[0].label, 'DOLIPRANE  1000 MG CPR B/8.')
+  })
+
+  test('par libellé : la désignation Médiciel de la ligne compte aussi', () => {
+    const r = rapprocher(
+      { designation: 'DOLIPRANE 1000 MG CPR B/8' },
+      [ligne({ label: 'DOLIPRANE 1G COMPRIMES 8', med: 'Doliprane 1000 mg cpr B/8' })],
+    )
+    assert.equal(r.matches.length, 1)
+    assert.equal(r.matches[0].by, 'libelle')
+    // On montre ce que dit le BL, pas le nom du catalogue.
+    assert.equal(r.matches[0].label, 'DOLIPRANE 1G COMPRIMES 8')
+  })
+
+  test('priorité code > cip > libellé : une ligne ne compte qu’une fois', () => {
+    const base = { code_mediciel: '777', cip: '3400930000001', designation: 'PRODUIT X B/10' }
+    const toutes = ligne({ code: '777', cip: '3400930000001', label: 'PRODUIT X B/10', qty: 2 })
+    const r = rapprocher(base, [toutes])
+    assert.equal(r.matches.length, 1)
+    assert.equal(r.matches[0].by, 'code')
+    assert.equal(r.qtyFound, 2, 'comptée une seule fois')
+
+    const cipEtLibelle = ligne({ code: '999', cip: '3400930000001', label: 'PRODUIT X B/10', qty: 4 })
+    const r2 = rapprocher(base, [cipEtLibelle])
+    assert.equal(r2.matches.length, 1)
+    assert.equal(r2.matches[0].by, 'cip')
+    assert.equal(r2.qtyFound, 4)
+  })
+
+  test('chaque ligne garde son propre critère', () => {
+    const base = { code_mediciel: '777', cip: '3400930000001', designation: 'PRODUIT X B/10' }
+    const r = rapprocher(base, [
+      ligne({ code: '777', qty: 1 }),
+      ligne({ cip: '3400930000001', qty: 1 }),
+      ligne({ label: 'produit x b/10', qty: 1 }),
+    ])
+    assert.deepEqual(r.matches.map((m) => m.by), ['code', 'cip', 'libelle'])
+    assert.equal(r.qtyFound, 3)
+  })
+
+  test('informations d’un rapprochement : numéro de ligne, libellé, quantité, facture', () => {
+    const l = ligne({ idx: 42, label: 'PRODUIT Z', code: '55', qty: 6, blDocId: 'doc-b' })
+    const r = rapprocher(
+      { code_mediciel: '55' },
+      [l],
+      { refByDocId: { 'doc-b': ' F-3003 ' }, currentRefs: ['F-2002'] },
+    )
+    assert.deepEqual(r.matches[0], { lineIdx: 42, label: 'PRODUIT Z', qty: 6, by: 'code', blReference: 'F-3003' })
+  })
+
+  test('sans idx : la position dans la liste sert de numéro de ligne', () => {
+    const l = { label: 'PRODUIT Z', code: '55', qty: 1, status: 'validated' }
+    const r = rapprocher({ code_mediciel: '55' }, [ligne(), l])
+    assert.equal(r.matches[0].lineIdx, 1)
+  })
+})
+
+describe('suggestMatches : jamais de rapprochement flou', () => {
+  const cas = [
+    ['dosage différent (50MG / 15MG)', 'ALEPSAL 50MG', 'ALEPSAL 15MG'],
+    ['dosage avec espace (50 MG / 15 MG)', 'ALEPSAL 50 MG CPR', 'ALEPSAL 15 MG CPR'],
+    ['conditionnement différent (B/30 / B/28)', 'ATACAND 8MG B/30', 'ATACAND 8MG B/28'],
+    ['même marque, dosage différent', 'DOLIPRANE 500 MG CPR B/16', 'DOLIPRANE 1000 MG CPR B/8'],
+    ['virgule décimale / entier (1,5 / 15)', 'LEVOTHYROX 1,5', 'LEVOTHYROX 15'],
+    ['nom incomplet (début du nom seulement)', 'ALEPSAL', 'ALEPSAL 50MG'],
+    ['nom plus long (suite de mots en plus)', 'AMOXICILLINE 500 MG', 'AMOXICILLINE 500 MG ACIDE CLAVULANIQUE'],
+    ['même marque, forme différente', 'EFFERALGAN 500 MG CPR', 'EFFERALGAN 500 MG SIROP'],
+  ]
+  for (const [nom, reclame, surBl] of cas) {
+    test(nom, () => {
+      assert.deepEqual(rapprocher({ designation: reclame }, [ligne({ label: surBl })]).matches, [])
+      assert.deepEqual(rapprocher({ designation: surBl }, [ligne({ label: reclame })]).matches, [])
+      // Ni par la désignation Médiciel de la ligne.
+      assert.deepEqual(rapprocher({ designation: reclame }, [ligne({ med: surBl })]).matches, [])
+    })
+  }
+
+  test('CIP différent d’un seul chiffre : pas de rapprochement', () => {
+    assert.deepEqual(rapprocher({ cip: '3400930012345' }, [ligne({ cip: '3400930012346' })]).matches, [])
+    // CIP 7 chiffres contre CIP 13 chiffres : pas de coupe-et-compare.
+    assert.deepEqual(rapprocher({ cip: '3400930' }, [ligne({ cip: '3400930012345' })]).matches, [])
+  })
+
+  test('code différent : pas de rapprochement', () => {
+    assert.deepEqual(rapprocher({ code_mediciel: '12345' }, [ligne({ code: '123456' })]).matches, [])
+    assert.deepEqual(rapprocher({ code_mediciel: '12345' }, [ligne({ code: '1234' })]).matches, [])
+  })
+
+  test('identifiants et libellé vides : jamais de rapprochement « vide contre vide »', () => {
+    const r = rapprocher(
+      { code_mediciel: '', cip: '', designation: '' },
+      [ligne({ code: '', cip: '', label: '', med: null }), ligne({ code: null, cip: null, label: '', med: '' })],
+    )
+    assert.deepEqual(r.matches, [])
+    // Un CIP sans aucun chiffre vaut « pas de CIP ».
+    assert.deepEqual(rapprocher({ cip: 'N/A' }, [ligne({ cip: '-' })]).matches, [])
+    // Un libellé fait seulement de ponctuation vaut « pas de libellé ».
+    assert.deepEqual(rapprocher({ designation: '---' }, [ligne({ label: '...' })]).matches, [])
+    // Code nul des deux côtés (réclamation sans code, ligne non appariée).
+    assert.deepEqual(rapprocher({ code_mediciel: null }, [ligne({ code: null })]).matches, [])
+  })
+})
+
+describe('suggestMatches : lignes à ignorer', () => {
+  test('les lignes exclues ne sont jamais rapprochées ; les lignes confirmées le sont', () => {
+    const r = rapprocher({ code_mediciel: '9' }, [
+      ligne({ code: '9', status: 'excluded', qty: 5 }),
+      ligne({ code: '9', status: 'validated', qty: 1 }),
+      ligne({ code: '9', status: 'manual', qty: 1 }),
+    ])
+    assert.equal(r.matches.length, 2)
+    assert.equal(r.qtyFound, 2)
+  })
+
+  test('code Médiciel d’une simple PROPOSITION (warning, auto, seen, erreur, statut absent) : jamais « même code »', () => {
+    for (const status of ['warning', 'auto', 'seen', 'error', undefined, 'ok']) {
+      const r = rapprocher({ code_mediciel: '1234', type: 'livre_non_facture', quantite: 1 }, [
+        ligne({ code: '1234', status, label: 'DOLIPRANE 500MG B/16', qty: 1 }),
+      ])
+      assert.deepEqual(r.matches, [], `statut ${String(status)} : pas de rapprochement par code`)
+      assert.equal(preselectSuggestion(r), false, `statut ${String(status)} : pas de pré-coche`)
+    }
+  })
+
+  test('désignation Médiciel d’une proposition : ne compte pas non plus (seul le libellé du BL compte)', () => {
+    for (const status of ['warning', 'auto', 'seen']) {
+      const r = rapprocher({ designation: 'ALEPSAL 50MG COMP B/30' }, [
+        ligne({ label: 'ALEPSAL 15MG COMP B/30', med: 'ALEPSAL 50MG COMP B/30', status }),
+      ])
+      assert.deepEqual(r.matches, [], `statut ${String(status)}`)
+    }
+    // Confirmée par la chargée : la désignation Médiciel compte.
+    for (const status of ['validated', 'manual']) {
+      const r = rapprocher({ designation: 'ALEPSAL 50MG COMP B/30' }, [
+        ligne({ label: 'ALEPSAL 50 COMPRIMES', med: 'ALEPSAL 50MG COMP B/30', status }),
+      ])
+      assert.equal(r.matches.length, 1, `statut ${String(status)}`)
+      assert.equal(r.matches[0].by, 'libelle')
+    }
+  })
+
+  test('cas réel ALEPSAL : facturé non livré « 50MG » (code 3002229), BL « 15MG » proposé comme 50MG (warning) : ni rapprochement ni alerte de double facturation', () => {
+    const l = ligne({ label: 'ALEPSAL 15MG COMP B/30', med: 'ALEPSAL 50MG COMP B/30', code: '3002229', status: 'warning', qty: 2 })
+    const facture = rapprocher({ type: 'facture_non_livre', designation: 'ALEPSAL 50MG COMP B/30', code_mediciel: '3002229' }, [l])
+    assert.deepEqual(facture.matches, [])
+    assert.equal(facture.refacture, false)
+    const livre = rapprocher({ type: 'livre_non_facture', quantite: 2, designation: 'ALEPSAL 50MG COMP B/30', code_mediciel: '3002229' }, [l])
+    assert.deepEqual(livre.matches, [])
+    assert.equal(preselectSuggestion(livre), false)
+  })
+
+  test('CIP et libellé imprimés sur le BL servent même si le produit Médiciel n’est pas confirmé', () => {
+    for (const status of ['warning', 'auto', 'seen']) {
+      const parCip = rapprocher({ cip: '3400930012345' }, [ligne({ cip: '3400930012345', status, code: '1' })])
+      assert.equal(parCip.matches[0]?.by, 'cip', `statut ${String(status)}`)
+      const parLibelle = rapprocher({ designation: 'PRODUIT X B/10' }, [ligne({ label: 'PRODUIT X B/10', status })])
+      assert.equal(parLibelle.matches[0]?.by, 'libelle', `statut ${String(status)}`)
+    }
+  })
+
+  test('le numéro de ligne reste celui du plan de travail même si une ligne exclue précède', () => {
+    const r = rapprocher({ code_mediciel: '9' }, [
+      ligne({ idx: 0, code: '1', status: 'excluded' }),
+      ligne({ idx: 1, code: '9' }),
+    ])
+    assert.deepEqual(r.matches.map((m) => m.lineIdx), [1])
+  })
+
+  test('la facture d’origine de la réclamation est écartée (casse et espaces ignorés)', () => {
+    const origine = ligne({ code: '9', blDocId: 'doc-origine', qty: 2 })
+    const suivante = ligne({ code: '9', blDocId: 'doc-suivante', qty: 2 })
+    const options = { refByDocId: { 'doc-origine': ' f - 1001 ', 'doc-suivante': 'F-2002' }, currentRefs: [] }
+    const r = rapprocher({ code_mediciel: '9', bl_reference: 'F-1001' }, [origine, suivante], options)
+    assert.deepEqual(r.matches.map((m) => m.lineIdx), [suivante.idx])
+    assert.equal(r.qtyFound, 2)
+    // Même chose si c'est la réclamation qui est écrite en minuscules, avec des espaces.
+    const r2 = rapprocher({ code_mediciel: '9', bl_reference: '  f-10 01 ' }, [origine, suivante], options)
+    assert.deepEqual(r2.matches.map((m) => m.lineIdx), [suivante.idx])
+  })
+
+  test('une facture voisine (autre numéro) n’est pas écartée', () => {
+    const l = ligne({ code: '9', blDocId: 'd' })
+    const r = rapprocher({ code_mediciel: '9', bl_reference: 'F-1001' }, [l], { refByDocId: { d: 'F-10010' }, currentRefs: [] })
+    assert.equal(r.matches.length, 1)
+  })
+
+  test('sans refByDocId, la première référence en cours sert (livraison à un seul BL)', () => {
+    const l = ligne({ code: '9', blDocId: 'inconnu' })
+    const origine = rapprocher({ code_mediciel: '9', bl_reference: 'F-1001' }, [l], { currentRefs: ['f-1001'] })
+    assert.deepEqual(origine.matches, [])
+    const suivante = rapprocher({ code_mediciel: '9', bl_reference: 'F-1001' }, [l], { currentRefs: ['F-2002', 'F-1001'] })
+    assert.equal(suivante.matches.length, 1)
+    assert.equal(suivante.matches[0].blReference, 'F-2002')
+  })
+
+  test('référence introuvable : on ne devine pas, la ligne reste rapprochable', () => {
+    const l = ligne({ code: '9', blDocId: 'inconnu' })
+    for (const options of [undefined, null, {}, { refByDocId: {}, currentRefs: [] }, { refByDocId: null, currentRefs: null }]) {
+      const r = suggestMatches([claim({ code_mediciel: '9', bl_reference: 'F-1001' })], [l], options)[0]
+      assert.equal(r.matches.length, 1)
+      assert.equal(r.matches[0].blReference, '')
+    }
+  })
+
+  test('un blDocId qui ressemble à une propriété d’objet n’est pas pris pour une référence', () => {
+    const l = ligne({ code: '9', blDocId: 'constructor' })
+    const r = rapprocher({ code_mediciel: '9', bl_reference: 'F-1001' }, [l], { refByDocId: {}, currentRefs: ['F-2002'] })
+    assert.equal(r.matches[0].blReference, 'F-2002')
+  })
+
+  test('deux BL dans la même livraison : chacun avec sa référence', () => {
+    const a = ligne({ code: '9', blDocId: 'a', qty: 1 })
+    const b = ligne({ code: '9', blDocId: 'b', qty: 1 })
+    const options = { refByDocId: { a: 'F-1001', b: 'F-2002' }, currentRefs: ['F-1001', 'F-2002'] }
+    const r = rapprocher({ code_mediciel: '9', bl_reference: 'F-1001' }, [a, b], options)
+    assert.deepEqual(r.matches.map((m) => m.blReference), ['F-2002'])
+  })
+})
+
+describe('suggestMatches : quantités, partiel, refacturation', () => {
+  test('plusieurs lignes du même produit : les quantités s’additionnent', () => {
+    const r = rapprocher({ code_mediciel: '9', quantite: 5 }, [ligne({ code: '9', qty: 3 }), ligne({ code: '9', qty: 2 })])
+    assert.equal(r.matches.length, 2)
+    assert.equal(r.qtyFound, 5)
+    assert.equal(r.partial, false)
+  })
+
+  test('partiel : moins que la quantité réclamée', () => {
+    const r = rapprocher({ code_mediciel: '9', quantite: 2 }, [ligne({ code: '9', qty: 1 })])
+    assert.equal(r.qtyFound, 1)
+    assert.equal(r.partial, true)
+    const plusieurs = rapprocher({ code_mediciel: '9', quantite: 5 }, [ligne({ code: '9', qty: 1 }), ligne({ code: '9', qty: 3 })])
+    assert.equal(plusieurs.qtyFound, 4)
+    assert.equal(plusieurs.partial, true)
+  })
+
+  test('pas partiel : quantité égale, supérieure, ou rien trouvé', () => {
+    assert.equal(rapprocher({ code_mediciel: '9', quantite: 2 }, [ligne({ code: '9', qty: 2 })]).partial, false)
+    assert.equal(rapprocher({ code_mediciel: '9', quantite: 2 }, [ligne({ code: '9', qty: 7 })]).partial, false)
+    const rien = rapprocher({ code_mediciel: '9', quantite: 2 }, [ligne({ code: '8', qty: 7 })])
+    assert.equal(rien.qtyFound, 0)
+    assert.equal(rien.partial, false)
+  })
+
+  test('quantité absente, NaN, illisible, nulle ou négative : rapprochée mais comptée 0', () => {
+    for (const qty of [undefined, null, '', NaN, 'abc', 0, -2, Infinity]) {
+      const r = rapprocher({ code_mediciel: '9', quantite: 2 }, [ligne({ code: '9', qty })])
+      assert.equal(r.matches.length, 1, `qty ${String(qty)} : toujours rapprochée`)
+      assert.equal(r.matches[0].qty, 0)
+      assert.equal(r.qtyFound, 0)
+      assert.equal(r.partial, false, 'une quantité inconnue n’est pas « partielle »')
+    }
+  })
+
+  test('une quantité inconnue ne gâche pas les autres lignes', () => {
+    const r = rapprocher({ code_mediciel: '9', quantite: 3 }, [ligne({ code: '9', qty: NaN }), ligne({ code: '9', qty: 2 })])
+    assert.equal(r.qtyFound, 2)
+    assert.equal(r.partial, true)
+  })
+
+  test('quantités écrites en texte (« 2 », « 1,5 ») et décimales sans bruit de flottants', () => {
+    const r = rapprocher({ code_mediciel: '9', quantite: 3 }, [ligne({ code: '9', qty: '2' }), ligne({ code: '9', qty: '1,5' })])
+    assert.equal(r.qtyFound, 3.5)
+    const flottants = rapprocher({ code_mediciel: '9', quantite: 0.3 }, [ligne({ code: '9', qty: 0.1 }), ligne({ code: '9', qty: 0.2 })])
+    assert.equal(flottants.qtyFound, 0.3)
+    assert.equal(flottants.partial, false)
+  })
+
+  test('quantité réclamée illisible (donnée abîmée) : jamais « partiel », sans planter', () => {
+    for (const quantite of [null, undefined, 'abc', NaN, 0]) {
+      const r = rapprocher({ code_mediciel: '9', quantite }, [ligne({ code: '9', qty: 1 })])
+      assert.equal(r.partial, false)
+      assert.equal(r.qtyFound, 1)
+    }
+  })
+
+  test('refacture : seulement pour un facturé non livré retrouvé sur la facture', () => {
+    const l = ligne({ code: '9', qty: 2 })
+    const facture = rapprocher({ type: 'facture_non_livre', code_mediciel: '9' }, [l])
+    assert.equal(facture.refacture, true)
+    assert.equal(facture.matches.length, 1)
+    // Un livré non facturé retrouvé, c'est le but : pas de risque de double facturation.
+    assert.equal(rapprocher({ type: 'livre_non_facture', code_mediciel: '9' }, [l]).refacture, false)
+    // Facturé non livré absent de la facture : rien à signaler.
+    assert.equal(rapprocher({ type: 'facture_non_livre', code_mediciel: '8' }, [l]).refacture, false)
+    // Type inconnu : jamais d'avertissement inventé.
+    assert.equal(rapprocher({ type: 'autre', code_mediciel: '9' }, [l]).refacture, false)
+  })
+
+  test('refacture même quand la quantité de la ligne est inconnue ou nulle (le produit est bien revenu)', () => {
+    const r = rapprocher({ type: 'facture_non_livre', code_mediciel: '9' }, [ligne({ code: '9', qty: NaN })])
+    assert.equal(r.refacture, true)
+    assert.equal(r.qtyFound, 0)
+  })
+
+  test('refacture : la facture d’origine ne compte pas (c’est là qu’il a été facturé la 1re fois)', () => {
+    const l = ligne({ code: '9', blDocId: 'o' })
+    const r = rapprocher({ type: 'facture_non_livre', code_mediciel: '9', bl_reference: 'F-1001' }, [l], {
+      refByDocId: { o: 'F-1001' },
+      currentRefs: [],
+    })
+    assert.equal(r.refacture, false)
+  })
+})
+
+describe('suggestMatches : forme du résultat', () => {
+  test('un élément par réclamation, dans l’ordre, avec la réclamation elle-même', () => {
+    const a = claim({ code_mediciel: '1' })
+    const b = claim({ code_mediciel: '2', type: 'livre_non_facture' })
+    const c = claim({ code_mediciel: '3' })
+    const r = suggestMatches([a, b, c], [ligne({ code: '2' })], REFS)
+    assert.equal(r.length, 3)
+    assert.equal(r[0].claim, a)
+    assert.equal(r[1].claim, b)
+    assert.equal(r[2].claim, c)
+    assert.deepEqual(r.map((x) => x.matches.length), [0, 1, 0])
+    assert.deepEqual(Object.keys(r[0]).sort(), ['claim', 'matches', 'partial', 'qtyFound', 'refacture'])
+  })
+
+  test('chaque réclamation est rapprochée indépendamment (les lignes peuvent servir à plusieurs)', () => {
+    // Deux réclamations du même produit voient la même ligne : c'est l'écran
+    // qui doit le faire remarquer, la logique ne répartit pas les unités.
+    const r = suggestMatches(
+      [claim({ code_mediciel: '9', type: 'livre_non_facture', quantite: 2 }), claim({ code_mediciel: '9', type: 'livre_non_facture', quantite: 2 })],
+      [ligne({ code: '9', qty: 2 })],
+      REFS,
+    )
+    assert.deepEqual(r.map((x) => x.qtyFound), [2, 2])
+  })
+
+  test('entrées vides ou absentes : liste vide, sans planter', () => {
+    assert.deepEqual(suggestMatches([], [ligne()], REFS), [])
+    assert.deepEqual(suggestMatches(null, null), [])
+    assert.deepEqual(suggestMatches(undefined, undefined, undefined), [])
+    const sansLigne = suggestMatches([claim({ code_mediciel: '9' })], null, REFS)
+    assert.equal(sansLigne.length, 1)
+    assert.deepEqual(sansLigne[0].matches, [])
+    assert.equal(sansLigne[0].qtyFound, 0)
+    // Éléments nuls dans les listes : ignorés.
+    const r = suggestMatches([null, claim({ code_mediciel: '9' })], [null, undefined, ligne({ code: '9' })], REFS)
+    assert.equal(r.length, 1)
+    assert.equal(r[0].matches.length, 1)
+  })
+
+  test('ne modifie ni les réclamations ni les lignes', () => {
+    const claims = [claim({ code_mediciel: '9', designation: 'Désignation Éé' })]
+    const lines = [ligne({ code: '9', label: 'Libellé' })]
+    const avant = JSON.stringify([claims, lines])
+    suggestMatches(claims, lines, REFS)
+    assert.equal(JSON.stringify([claims, lines]), avant)
+  })
+})
+
+describe('preselectSuggestion', () => {
+  // Un résultat de suggestMatches pour un livré non facturé de 2 unités.
+  const livre = (lignes, over = {}) =>
+    rapprocher({ type: 'livre_non_facture', quantite: 2, code_mediciel: '9', cip: '3400930000001', designation: 'PRODUIT X B/10', ...over }, lignes)
+
+  test('livré non facturé retrouvé par son code, quantité complète : pré-coché', () => {
+    assert.equal(preselectSuggestion(livre([ligne({ code: '9', qty: 2 })])), true)
+  })
+
+  test('retrouvé par son CIP, quantité complète : pré-coché', () => {
+    assert.equal(preselectSuggestion(livre([ligne({ cip: '3400930000001', qty: 2 })])), true)
+  })
+
+  test('quantité supérieure à la réclamation : pré-coché', () => {
+    assert.equal(preselectSuggestion(livre([ligne({ code: '9', qty: 6 })])), true)
+  })
+
+  test('quantité complète en plusieurs lignes : pré-coché', () => {
+    assert.equal(preselectSuggestion(livre([ligne({ code: '9', qty: 1 }), ligne({ code: '9', qty: 1 })])), true)
+  })
+
+  test('libellé seul : jamais pré-coché', () => {
+    const r = livre([ligne({ label: 'PRODUIT X B/10', qty: 2 })], { code_mediciel: null, cip: null })
+    assert.equal(r.matches[0].by, 'libelle')
+    assert.equal(preselectSuggestion(r), false)
+  })
+
+  test('code ou CIP sur une ligne, libellé sur l’autre, quantité complète : pré-coché (au moins un identifiant)', () => {
+    const r = livre([ligne({ code: '9', qty: 1 }), ligne({ label: 'PRODUIT X B/10', qty: 1 })])
+    assert.deepEqual(r.matches.map((m) => m.by), ['code', 'libelle'])
+    assert.equal(preselectSuggestion(r), true)
+  })
+
+  test('quantité partielle : jamais pré-coché', () => {
+    const r = livre([ligne({ code: '9', qty: 1 })])
+    assert.equal(r.partial, true)
+    assert.equal(preselectSuggestion(r), false)
+  })
+
+  test('rien trouvé, ou quantité de la ligne inconnue : pas pré-coché', () => {
+    assert.equal(preselectSuggestion(livre([ligne({ code: '8', qty: 2 })])), false)
+    assert.equal(preselectSuggestion(livre([ligne({ code: '9', qty: NaN })])), false)
+    assert.equal(preselectSuggestion(livre([ligne({ code: '9', qty: undefined })])), false)
+  })
+
+  test('facturé non livré : jamais pré-coché (« Reçu » se coche à la main au déballage)', () => {
+    const r = rapprocher({ type: 'facture_non_livre', quantite: 2, code_mediciel: '9' }, [ligne({ code: '9', qty: 2 })])
+    assert.equal(r.matches[0].by, 'code')
+    assert.equal(preselectSuggestion(r), false)
+    assert.equal(preselectSuggestion(livre([ligne({ code: '9', qty: 2 })], { type: 'autre' })), false)
+  })
+
+  test('quantité réclamée illisible ou résultat incomplet : pas pré-coché, sans planter', () => {
+    assert.equal(preselectSuggestion(livre([ligne({ code: '9', qty: 2 })], { quantite: 'abc' })), false)
+    assert.equal(preselectSuggestion(null), false)
+    assert.equal(preselectSuggestion(undefined), false)
+    assert.equal(preselectSuggestion({}), false)
+    assert.equal(preselectSuggestion({ claim: claim({ type: 'livre_non_facture' }) }), false)
+  })
+
+  test('bon de commande chargé : les unités commandées ne régularisent rien (pas de pré-coche)', () => {
+    // 2 manquants réclamés ; la pharmacie en a recommandé 2, la facture en porte 2.
+    const recommande = livre([ligne({ code: '9', qty: 2, hasOrderDoc: true, qtyCommandee: 2 })])
+    assert.equal(recommande.qtyFound, 2)
+    assert.equal(recommande.matches[0].commande, 2)
+    assert.equal(preselectSuggestion(recommande), false)
+    // Facturé plus que commandé : seul l'excédent compte.
+    assert.equal(preselectSuggestion(livre([ligne({ code: '9', qty: 3, hasOrderDoc: true, qtyCommandee: 2 })])), false)
+    assert.equal(preselectSuggestion(livre([ligne({ code: '9', qty: 4, hasOrderDoc: true, qtyCommandee: 2 })])), true)
+    // Rien commandé : tout ce qui est facturé compte.
+    assert.equal(preselectSuggestion(livre([ligne({ code: '9', qty: 2, hasOrderDoc: true, qtyCommandee: 0 })])), true)
+  })
+
+  test('sans bon de commande (ou quantité commandée inconnue) : comme avant, aucun champ en plus', () => {
+    const sans = livre([ligne({ code: '9', qty: 2 })])
+    assert.equal('commande' in sans.matches[0], false)
+    assert.equal(preselectSuggestion(sans), true)
+    for (const over of [{ hasOrderDoc: false, qtyCommandee: 2 }, { hasOrderDoc: true, qtyCommandee: null }, { hasOrderDoc: true, qtyCommandee: 'abc' }]) {
+      const r = livre([ligne({ code: '9', qty: 2, ...over })])
+      assert.equal('commande' in r.matches[0], false)
+      assert.equal(preselectSuggestion(r), true)
+    }
+  })
+
+  test('la facture d’origine n’alimente pas la suggestion', () => {
+    const l = ligne({ code: '9', qty: 2, blDocId: 'o' })
+    const r = rapprocher({ type: 'livre_non_facture', quantite: 2, code_mediciel: '9', bl_reference: 'F-1001' }, [l], {
+      refByDocId: { o: 'F-1001' },
+      currentRefs: [],
+    })
+    assert.equal(preselectSuggestion(r), false)
+  })
+})
+
+describe('buildRegleEvent', () => {
+  const trouve = (over = {}, lignes = [ligne({ code: '9', qty: 2 })]) =>
+    rapprocher({ type: 'livre_non_facture', quantite: 3, code_mediciel: '9', ...over }, lignes)
+
+  test('mode « facture » : retrouvé sur la facture, quantité retrouvée', () => {
+    const m = trouve()
+    const e = buildRegleEvent(m, { blReference: 'F-2002', saisiPar: 'Awa', mode: 'facture' })
+    assert.equal(e.reclamationId, m.claim.id)
+    assert.deepEqual(e.payload, {
+      event: 'regle',
+      bl_reference: 'F-2002',
+      quantite: 2,
+      note: 'Retrouvé sur la facture N° F-2002 (suggestion confirmée)',
+      saisi_par: 'Awa',
+    })
+  })
+
+  test('mode « facture » : quantité retrouvée inconnue → null (pas celle de la réclamation)', () => {
+    const e = buildRegleEvent(trouve({}, [ligne({ code: '9', qty: NaN })]), { blReference: 'F-2002', mode: 'facture' })
+    assert.equal(e.payload.quantite, null)
+    const rien = buildRegleEvent(trouve({}, []), { blReference: 'F-2002', mode: 'facture' })
+    assert.equal(rien.payload.quantite, null)
+  })
+
+  test('mode « recu » : coché au déballage, quantité de la réclamation', () => {
+    const m = rapprocher({ type: 'facture_non_livre', quantite: 4, code_mediciel: '9' }, [])
+    const e = buildRegleEvent(m, { blReference: 'F-2002', saisiPar: 'Awa', mode: 'recu' })
+    assert.equal(e.reclamationId, m.claim.id)
+    assert.deepEqual(e.payload, {
+      event: 'regle',
+      bl_reference: 'F-2002',
+      quantite: 4,
+      note: 'Reçu à la livraison de la facture N° F-2002 (coché au déballage)',
+      saisi_par: 'Awa',
+    })
+  })
+
+  test('mode « recu » : la quantité est celle de la réclamation même si la ligne est retrouvée (refacture)', () => {
+    const m = rapprocher({ type: 'facture_non_livre', quantite: 4, code_mediciel: '9' }, [ligne({ code: '9', qty: 1 })])
+    assert.equal(m.qtyFound, 1)
+    assert.equal(buildRegleEvent(m, { blReference: 'F-2002', mode: 'recu' }).payload.quantite, 4)
+  })
+
+  test('référence et nom : rognés ; vides → null ; note sans numéro si pas de référence', () => {
+    const m = trouve()
+    const e = buildRegleEvent(m, { blReference: '  F-2002  ', saisiPar: '   ', mode: 'facture' })
+    assert.equal(e.payload.bl_reference, 'F-2002')
+    assert.equal(e.payload.saisi_par, null)
+    for (const blReference of ['', '   ', null, undefined]) {
+      const sans = buildRegleEvent(m, { blReference, mode: 'facture' })
+      assert.equal(sans.payload.bl_reference, null)
+      assert.equal(sans.payload.saisi_par, null)
+      assert.equal(sans.payload.note, 'Retrouvé sur la facture (suggestion confirmée)')
+    }
+    assert.equal(buildRegleEvent(m, { mode: 'recu' }).payload.note, 'Reçu à la livraison de la facture (coché au déballage)')
+  })
+
+  test('longueurs : référence ≤ 200, note ≤ 1000, nom ≤ 100 (limites de la base)', () => {
+    const m = trouve()
+    for (const mode of ['facture', 'recu']) {
+      const e = buildRegleEvent(m, { blReference: `F-${'9'.repeat(500)}`, saisiPar: 'A'.repeat(300), mode })
+      assert.equal(e.payload.bl_reference.length, 200)
+      assert.ok(e.payload.note.length <= 1000)
+      assert.ok(e.payload.note.endsWith(mode === 'facture' ? '(suggestion confirmée)' : '(coché au déballage)'))
+      assert.equal(e.payload.saisi_par.length, 100)
+    }
+  })
+
+  test('mode « facture » : jamais plus que la réclamation (ligne de facture de 20 pour 1 réclamée → 1)', () => {
+    const m = trouve({ quantite: 1 }, [ligne({ code: '9', qty: 20 })])
+    assert.equal(m.qtyFound, 20)
+    assert.equal(buildRegleEvent(m, { blReference: 'F-2002', mode: 'facture' }).payload.quantite, 1)
+    // Retrouvé exactement, ou moins que réclamé : la quantité retrouvée.
+    assert.equal(buildRegleEvent(trouve({ quantite: 3 }, [ligne({ code: '9', qty: 3 })]), { blReference: 'F', mode: 'facture' }).payload.quantite, 3)
+    assert.equal(buildRegleEvent(trouve({ quantite: 3 }, [ligne({ code: '9', qty: 2 })]), { blReference: 'F', mode: 'facture' }).payload.quantite, 2)
+  })
+
+  test('quantité hors bornes de la base → null plutôt qu’une valeur refusée', () => {
+    // Quantité réclamée illisible : rien ne borne la quantité retrouvée.
+    const m = trouve({ quantite: 'abc' }, [ligne({ code: '9', qty: 250000 })])
+    assert.equal(m.qtyFound, 250000)
+    assert.equal(buildRegleEvent(m, { blReference: 'F', mode: 'facture' }).payload.quantite, null)
+  })
+
+  test('mode « recu » + produit revenu sur la facture : la note garde l’avertissement de double facturation', () => {
+    const m = rapprocher({ type: 'facture_non_livre', quantite: 2, code_mediciel: '9' }, [ligne({ code: '9', qty: 2 })])
+    assert.equal(m.refacture, true)
+    const { payload } = buildRegleEvent(m, { blReference: 'F-2002', mode: 'recu' })
+    assert.ok(payload.note.startsWith('Reçu à la livraison de la facture N° F-2002 (coché au déballage)'))
+    assert.match(payload.note, /double facturation/)
+    assert.match(payload.note, /à vérifier/)
+    assert.ok(payload.note.length <= 1000)
+    // Sans produit revenu sur la facture : note inchangée.
+    const sans = rapprocher({ type: 'facture_non_livre', quantite: 2, code_mediciel: '9' }, [])
+    assert.equal(buildRegleEvent(sans, { blReference: 'F-2002', mode: 'recu' }).payload.note, 'Reçu à la livraison de la facture N° F-2002 (coché au déballage)')
+    // Même avec une très longue référence : la note reste dans la limite de la base.
+    const longue = buildRegleEvent(m, { blReference: 'F'.repeat(999), mode: 'recu' }).payload
+    assert.ok(longue.note.length <= 1000)
+    assert.deepEqual(buildEventRows([m.claim.id], longue).errors, [])
+  })
+
+  test('l’événement est accepté tel quel par buildEventRows (même contrôle que addEvent)', () => {
+    const m = trouve()
+    for (const mode of ['facture', 'recu']) {
+      const { reclamationId, payload } = buildRegleEvent(m, { blReference: 'F-2002', saisiPar: 'Awa', mode })
+      const { rows, errors } = buildEventRows([reclamationId], payload)
+      assert.deepEqual(errors, [])
+      assert.equal(rows.length, 1)
+      assert.equal(rows[0].reclamation_id, m.claim.id)
+      assert.equal(rows[0].event, 'regle')
+    }
+    // Même avec des valeurs tronquées / sans référence ni quantité.
+    const extremes = buildRegleEvent(trouve({}, []), { blReference: 'X'.repeat(999), saisiPar: 'Y'.repeat(999), mode: 'facture' })
+    assert.deepEqual(buildEventRows([extremes.reclamationId], extremes.payload).errors, [])
+  })
+
+  test('mode inconnu ou absent : erreur claire plutôt qu’une note fausse', () => {
+    const m = trouve()
+    assert.throws(() => buildRegleEvent(m, { blReference: 'F', mode: 'autre' }), /mode/i)
+    assert.throws(() => buildRegleEvent(m, { blReference: 'F' }), /mode/i)
+    assert.throws(() => buildRegleEvent(m), /mode/i)
+  })
+
+  test('résultat de rapprochement sans réclamation : id null (addEvent le refusera proprement), sans planter', () => {
+    const e = buildRegleEvent({}, { blReference: 'F', mode: 'recu' })
+    assert.equal(e.reclamationId, null)
+    assert.equal(e.payload.quantite, null)
+    assert.ok(buildEventRows([e.reclamationId], e.payload).errors.length > 0)
+  })
+
+  test('ne modifie pas le résultat reçu', () => {
+    const m = trouve()
+    const avant = JSON.stringify(m)
+    buildRegleEvent(m, { blReference: 'F-2002', saisiPar: 'Awa', mode: 'facture' })
+    assert.equal(JSON.stringify(m), avant)
+  })
+})
+
+describe('activeClaimsForSupplier', () => {
+  test('seulement les réclamations actives du fournisseur (ouvertes et à vérifier)', () => {
+    const ouverte = claim({ statut: 'ouverte' })
+    const averifier = claim({ statut: 'a_verifier' })
+    const reglee = claim({ statut: 'reglee' })
+    const annulee = claim({ statut: 'annulee' })
+    const autre = claim({ supplier_name: 'Toko Pharma' })
+    const r = activeClaimsForSupplier([ouverte, averifier, reglee, annulee, autre], 'Champeaux')
+    assert.deepEqual(r.map((c) => c.id).sort(), [ouverte.id, averifier.id].sort())
+  })
+
+  test('nom du fournisseur comparé sans casse, sans accents, espaces réduits', () => {
+    const a = claim({ supplier_name: 'PHARMACIE DE CHAMPEAUX' })
+    const b = claim({ supplier_name: 'Pharmacie de  Champeaux ' })
+    const c = claim({ supplier_name: 'Pharmacie de Champeaux' })
+    const accent = claim({ supplier_name: 'Pharmacie Rhône' })
+    const r = activeClaimsForSupplier([a, b, c, accent], 'pharmacie de champeaux')
+    assert.equal(r.length, 3)
+    assert.deepEqual(activeClaimsForSupplier([accent], 'PHARMACIE RHONE').map((x) => x.id), [accent.id])
+    assert.deepEqual(activeClaimsForSupplier([accent], '  pharmacie   rhône ').map((x) => x.id), [accent.id])
+  })
+
+  test('un nom proche n’est pas le même fournisseur', () => {
+    const c = claim({ supplier_name: 'Champeaux Sud' })
+    assert.deepEqual(activeClaimsForSupplier([c], 'Champeaux'), [])
+  })
+
+  test('ordre : livrés non facturés d’abord, puis facturés non livrés ; les plus anciennes d’abord', () => {
+    const f1 = claim({ type: 'facture_non_livre', date_constat: '2026-12-01' })
+    const f2 = claim({ type: 'facture_non_livre', date_constat: '2026-11-01' })
+    const l1 = claim({ type: 'livre_non_facture', date_constat: '2026-12-05' })
+    const l2 = claim({ type: 'livre_non_facture', date_constat: '2026-10-20' })
+    const r = activeClaimsForSupplier([f1, l1, f2, l2], 'Champeaux')
+    assert.deepEqual(r.map((c) => c.id), [l2.id, l1.id, f2.id, f1.id])
+  })
+
+  test('même date : l’ordre de saisie (id) ; un type inconnu passe en dernier', () => {
+    const b = claim({ type: 'livre_non_facture', date_constat: '2026-12-01' })
+    const a = claim({ type: 'livre_non_facture', date_constat: '2026-12-01' })
+    a.id = b.id - 1000
+    const inconnu = claim({ type: 'autre', date_constat: '2020-01-01' })
+    const f = claim({ type: 'facture_non_livre', date_constat: '2026-12-10' })
+    const r = activeClaimsForSupplier([inconnu, f, b, a], 'Champeaux')
+    assert.deepEqual(r.map((c) => c.id), [a.id, b.id, f.id, inconnu.id])
+  })
+
+  test('sans nom de fournisseur ou sans réclamation : liste vide', () => {
+    const c = claim()
+    assert.deepEqual(activeClaimsForSupplier([c], ''), [])
+    assert.deepEqual(activeClaimsForSupplier([c], '   '), [])
+    assert.deepEqual(activeClaimsForSupplier([c], null), [])
+    assert.deepEqual(activeClaimsForSupplier([c], undefined), [])
+    assert.deepEqual(activeClaimsForSupplier(null, 'Champeaux'), [])
+    assert.deepEqual(activeClaimsForSupplier([], 'Champeaux'), [])
+    assert.deepEqual(activeClaimsForSupplier([null, undefined], 'Champeaux'), [])
+  })
+
+  test('ne modifie pas la liste reçue', () => {
+    const l = claim({ type: 'livre_non_facture', date_constat: '2026-12-05' })
+    const f = claim({ type: 'facture_non_livre', date_constat: '2026-11-05' })
+    const entree = [f, l]
+    activeClaimsForSupplier(entree, 'Champeaux')
+    assert.deepEqual(entree, [f, l])
+  })
+})
+
+describe('otherSuppliersWithActiveClaims', () => {
+  test('les autres fournisseurs ayant des réclamations actives, avec leur nombre, par ordre alphabétique', () => {
+    const r = otherSuppliersWithActiveClaims(
+      [
+        claim({ supplier_name: 'Toko Pharma' }),
+        claim({ supplier_name: 'Toko Pharma', statut: 'a_verifier' }),
+        claim({ supplier_name: 'Alpha Santé' }),
+        claim({ supplier_name: 'Champeaux' }),
+      ],
+      'Pharmacie du BL inconnue',
+    )
+    assert.deepEqual(r, [
+      { supplier: 'Alpha Santé', count: 1 },
+      { supplier: 'Champeaux', count: 1 },
+      { supplier: 'Toko Pharma', count: 2 },
+    ])
+  })
+
+  test('exclut le fournisseur courant, quelle que soit l’écriture de son nom', () => {
+    const r = otherSuppliersWithActiveClaims(
+      [claim({ supplier_name: 'PHARMACIE DE CHAMPEAUX' }), claim({ supplier_name: 'pharmacie  de champeaux' }), claim({ supplier_name: 'Toko' })],
+      'Pharmacie de Champeaux',
+    )
+    assert.deepEqual(r, [{ supplier: 'Toko', count: 1 }])
+  })
+
+  test('ne compte que les réclamations actives', () => {
+    const r = otherSuppliersWithActiveClaims(
+      [claim({ supplier_name: 'Toko', statut: 'reglee' }), claim({ supplier_name: 'Toko', statut: 'annulee' }), claim({ supplier_name: 'Alpha', statut: 'ouverte' })],
+      'Champeaux',
+    )
+    assert.deepEqual(r, [{ supplier: 'Alpha', count: 1 }])
+  })
+
+  test('écritures différentes d’un même autre fournisseur : un seul, nom nettoyé', () => {
+    const r = otherSuppliersWithActiveClaims(
+      [claim({ supplier_name: ' Toko  Pharma' }), claim({ supplier_name: 'TOKO PHARMA' })],
+      'Champeaux',
+    )
+    assert.deepEqual(r, [{ supplier: 'Toko Pharma', count: 2 }])
+  })
+
+  test('aucun autre fournisseur, ou entrées vides : liste vide', () => {
+    assert.deepEqual(otherSuppliersWithActiveClaims([claim()], 'Champeaux'), [])
+    assert.deepEqual(otherSuppliersWithActiveClaims([], 'Champeaux'), [])
+    assert.deepEqual(otherSuppliersWithActiveClaims(null, 'Champeaux'), [])
+    assert.deepEqual(otherSuppliersWithActiveClaims([claim({ supplier_name: '  ' })], 'Champeaux'), [])
+  })
+
+  test('sans nom de fournisseur courant : tous les fournisseurs ayant des réclamations actives', () => {
+    const r = otherSuppliersWithActiveClaims([claim({ supplier_name: 'Toko' }), claim({ supplier_name: 'Champeaux' })], '')
+    assert.deepEqual(r.map((x) => x.supplier), ['Champeaux', 'Toko'])
   })
 })
