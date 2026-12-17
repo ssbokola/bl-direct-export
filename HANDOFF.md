@@ -376,6 +376,15 @@ Nouvel écran (bouton sur l'accueil, `OrderEstimate.jsx`, écran `estimate` d'`A
 
 **Non vérifié en réel** : aucune écriture n'a été faite en production depuis l'interface pour la tester (refus du test avec une ligne jetable) ; le parcours d'écriture (insertion avec la clé publique) n'a été éprouvé que contre un faux client en navigateur et via les contraintes (insertions SQL de la reprise). La première vraie saisie fera foi. Lecture (vue, liste, relance) vérifiée en navigateur sur les vraies données. Même réserve pour l'étape 2 : essayée en navigateur avec Supabase simulé (requêtes interceptées, aucune écriture réelle) sur un PDF de facture fabriqué, pas sur la vraie facture Champeaux scannée ; si le nom de fournisseur lu par l'OCR diffère de celui des réclamations, le bandeau reste muet (sauf nom proche). Étape 3 : même réserve (aucune écriture d'essai en production) ; la migration a été éprouvée sur un Postgres jetable (PGlite) puis testée en transaction annulée sur la vraie base avant application.
 
+### Ne rien perdre, ne rien sortir à 0 F (17/12/2026)
+
+- **Abandonner un BL se confirme** (`ConfirmDialog`), par tous les chemins ; fermer ou recharger la page avertit dès qu'un BL est lu ; « ← Accueil » garde l'import tel quel. Consulter un BL archivé depuis l'accueil d'une session ne démonte plus la session.
+- **Une étape ne s'ouvre que si l'état du moment le permet** (`etapeAccessible`, `utils/blGuards.js`) : boutons, rail, ruban et palette suivent la même règle.
+- **Export** : un prix à 0 F bloque tant que la case n'est pas cochée ; « Traiter un autre BL » demande confirmation s'il reste un fichier non téléchargé ou modifié depuis son téléchargement.
+- **Champs nombre** (`NumberField`) : « 1.6 » tapé au point donnait 6.
+- **Piège** : l'écran d'import est remonté en gardant ses données. Tout ce qui doit survivre va dans `importData` (documents), pas dans l'état d'un composant ; les identifiants de BL viennent de `nextDocumentId`, jamais d'un compteur local.
+- **Pas fait, à décider** : les lignes « À vérifier » non confirmées n'empêchent pas d'exporter (une proposition douteuse peut partir telle quelle). Aussi : sur un navigateur réglé en anglais, « 1,6 » donne 16 ; un 0 F exporté en cochant la case devient le « dernier prix connu » du produit.
+
 ---
 
 ## 13. Limitations connues

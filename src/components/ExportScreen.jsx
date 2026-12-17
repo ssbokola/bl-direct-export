@@ -1,4 +1,6 @@
+import { useState } from 'react'
 import { fmtEurUnit, fmtF } from '../blConstants'
+import { lignesSansPrix } from '../utils/blGuards.js'
 import { PrimaryButton, RuptureDownloadButtons, SecondaryButton } from './HomeScreen'
 
 /**
@@ -24,6 +26,11 @@ export function ExportScreen({
   onFinish,
 }) {
   const grid = '72px minmax(0,1fr) 48px 48px 84px 84px 46px'
+  // Aucun prix à 0 F ne part vers Médiciel sans que la personne le dise : les
+  // téléchargements et l'enregistrement du BL attendent la case cochée.
+  const sansPrix = lignesSansPrix(rows)
+  const [accepte, setAccepte] = useState(false)
+  const bloque = sansPrix.length > 0 && !accepte
   const kicker = {
     fontSize: 10,
     letterSpacing: '.1em',
@@ -41,7 +48,9 @@ export function ExportScreen({
             <div style={{ fontFamily: 'var(--font-heading)', fontSize: 15 }}>Export Médiciel</div>
           </div>
           <SecondaryButton onClick={onBack}>← Validation</SecondaryButton>
-          <SecondaryButton onClick={onFinish}>Traiter un autre BL</SecondaryButton>
+          <SecondaryButton onClick={onFinish} disabled={bloque}>
+            Traiter un autre BL
+          </SecondaryButton>
         </header>
 
         <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0,1fr) 320px', gap: 20, alignItems: 'start' }}>
@@ -55,6 +64,38 @@ export function ExportScreen({
               {files.length > 1 ? `, réparties sur ${files.length} BL` : ''}. Fichier{files.length > 1 ? 's' : ''} XLSX
               d'import direct, taux {fmtF(bl.taux)} et coefficient ×{bl.coeff.toFixed(2).replace('.', ',')}.
             </p>
+
+            {sansPrix.length > 0 && (
+              <div
+                role="alert"
+                style={{
+                  margin: '18px 0 0',
+                  padding: '14px 16px',
+                  border: '1px solid var(--color-error)',
+                  background: 'var(--color-error-bg)',
+                  fontSize: 13,
+                  lineHeight: 1.5,
+                }}
+              >
+                <div style={{ color: 'var(--color-error)', fontWeight: 600 }}>
+                  {sansPrix.length} ligne{sansPrix.length > 1 ? 's' : ''} avec un prix à 0 F
+                </div>
+                <ul style={{ margin: '6px 0', paddingLeft: 18, maxHeight: 140, overflowY: 'auto' }}>
+                  {sansPrix.map((r) => (
+                    <li key={r.idx} className="num">
+                      {r.produit} : achat {fmtF(r.pa)} F, vente {fmtF(r.pv)} F
+                    </li>
+                  ))}
+                </ul>
+                <div style={{ color: 'var(--color-neutral-200)' }}>
+                  Vente à 0 : corrigez à la Validation. Achat à 0 : le BL ne donne pas de prix pour ce produit.
+                </div>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 10, cursor: 'pointer' }}>
+                  <input type="checkbox" checked={accepte} onChange={(e) => setAccepte(e.target.checked)} />
+                  Exporter quand même avec ces prix à 0 F
+                </label>
+              </div>
+            )}
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10, margin: '18px 0 24px' }}>
               {files.map((f) => (
@@ -96,7 +137,7 @@ export function ExportScreen({
                       {f.fileMeta}
                     </div>
                   </div>
-                  <PrimaryButton onClick={f.onDownload}>
+                  <PrimaryButton onClick={f.onDownload} disabled={bloque}>
                     {f.downloaded ? 'Télécharger à nouveau' : 'Télécharger'}
                   </PrimaryButton>
                 </div>

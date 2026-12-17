@@ -1,6 +1,7 @@
 import { useState, useCallback, useRef, useMemo } from 'react'
 import { buildSearchIndex, searchMediciel } from '../utils/matching.js'
-import { makeEmptyDocument } from '../blDocument.js'
+import { makeEmptyDocument, nextDocumentId } from '../blDocument.js'
+import { ConfirmDialog } from './ConfirmDialog.jsx'
 
 const SOURCES = [
   { key: 'direct-export', label: 'Direct Export', hint: 'PDF natif du fournisseur' },
@@ -388,9 +389,10 @@ const kicker = {
  * Une carte de BL — tout ce qui, avant le multi-BL, vivait une seule fois
  * dans Step1Import (lecture du PDF, champs détectés, contrôle du total,
  * lignes lues + ajout manuel) est ici scopé à UN document de `blDocuments`.
- * Son état (chargement OCR, erreur, formulaire d'ajout, total ressaisi) est
- * local au composant : chaque carte scanne/se corrige indépendamment des
- * autres, y compris en parallèle.
+ * Son état d'affichage (chargement OCR, erreur, formulaire d'ajout) est local
+ * au composant : chaque carte scanne/se corrige indépendamment des autres, y
+ * compris en parallèle. Ce qui a été lu ou saisi vit dans `doc`, qui survit à
+ * un aller-retour par l'accueil.
  */
 function BlDocumentCard({ doc, index, total, source, medicielProducts, onUpdate, onRemove, canRemove }) {
   const [loading, setLoading] = useState(false)
@@ -398,10 +400,9 @@ function BlDocumentCard({ doc, index, total, source, medicielProducts, onUpdate,
   const [error, setError] = useState(null)
   const [showManualForm, setShowManualForm] = useState(false)
   // Le total imprimé sur le BL, quand l'OCR a su le lire, pré-remplit le
-  // contrôle du total (modifiable) — doc.printedTotalHt survit à un retour sur
-  // cette étape, contrairement à un état local.
-  const [invoiceTotal, setInvoiceTotal] = useState(() => toTotalField(doc.printedTotalHt))
-  const [totalIsRead, setTotalIsRead] = useState(Boolean(doc.printedTotalHt))
+  // contrôle du total ; une saisie à la main (doc.typedTotal) le remplace.
+  const invoiceTotal = doc.typedTotal ?? toTotalField(doc.printedTotalHt)
+  const totalIsRead = doc.typedTotal == null && Boolean(doc.printedTotalHt)
 
   // Un seul PDF, ou une ou plusieurs photos (une par page) — jamais un mélange.
   const handleBlFiles = useCallback(async (files) => {
@@ -453,9 +454,8 @@ function BlDocumentCard({ doc, index, total, source, medicielProducts, onUpdate,
         return
       }
       const printedTotal = result.printedTotalHt ?? null
-      setInvoiceTotal(toTotalField(printedTotal))
-      setTotalIsRead(Boolean(printedTotal))
       onUpdate({
+        typedTotal: null,
         // Pour des photos, `pdfFile` n'est qu'un descripteur d'affichage (nom, taille).
         pdfFile: asPhotos
           ? {
@@ -647,7 +647,7 @@ function BlDocumentCard({ doc, index, total, source, medicielProducts, onUpdate,
                 type="text"
                 inputMode="decimal"
                 value={invoiceTotal}
-                onChange={(e) => { setInvoiceTotal(e.target.value); setTotalIsRead(false) }}
+                onChange={(e) => onUpdate({ typedTotal: e.target.value })}
                 placeholder="ex. 889,73"
                 className="num"
                 style={{
@@ -852,18 +852,27 @@ export default function Step1Import({ data, onUpdate, onNext }) {
   const [excelLoading, setExcelLoading] = useState(false)
   const [orderLoading, setOrderLoading] = useState(false)
   const [errors, setErrors] = useState({})
-  const nextDocId = useRef(2)
-
   const source = data.source
   const blDocuments = data.blDocuments
 
-  const handleSourceChange = useCallback((newSource) => {
+  // Changer de source vide les BL chargés : recliquer sur la source déjà
+  // choisie ne fait rien, et en changer alors que des lignes sont lues (un scan
+  // et ses corrections) se demande d'abord.
+  const [pendingSource, setPendingSource] = useState(null)
+
+  const applySource = useCallback((newSource) => {
     onUpdate({
       source: newSource,
-      blDocuments: [makeEmptyDocument(1)],
+      blDocuments: [makeEmptyDocument(nextDocumentId(blDocuments))],
     })
-    nextDocId.current = 2
-  }, [onUpdate])
+    setPendingSource(null)
+  }, [blDocuments, onUpdate])
+
+  const handleSourceChange = useCallback((newSource) => {
+    if (newSource === source) return
+    if (blDocuments.some((d) => d.blProducts?.length > 0)) setPendingSource(newSource)
+    else applySource(newSource)
+  }, [source, blDocuments, applySource])
 
   // Formes fonctionnelles (voir App.updateImportData) : un scan qui se termine
   // 30 s plus tard ne doit pas écraser, avec la liste de documents qu'il avait
@@ -873,9 +882,9 @@ export default function Step1Import({ data, onUpdate, onNext }) {
   }, [onUpdate])
 
   const handleAddDocument = useCallback(() => {
-    const id = nextDocId.current++
+    const id = nextDocumentId(blDocuments)
     onUpdate((d) => ({ blDocuments: [...d.blDocuments, makeEmptyDocument(id)] }))
-  }, [onUpdate])
+  }, [blDocuments, onUpdate])
 
   const handleRemoveDocument = useCallback((docId) => {
     onUpdate((d) => (d.blDocuments.length <= 1 ? {} : { blDocuments: d.blDocuments.filter((doc) => doc.id !== docId) }))
@@ -926,6 +935,18 @@ export default function Step1Import({ data, onUpdate, onNext }) {
 
   return (
     <div>
+      {pendingSource && (
+        <ConfirmDialog
+          title="Changer de source ?"
+          safeLabel="Garder mes fichiers"
+          dangerLabel="Changer de source"
+          onClose={() => setPendingSource(null)}
+          onDanger={() => applySource(pendingSource)}
+        >
+          Les bons de livraison déjà chargés et leurs corrections seront effacés.
+        </ConfirmDialog>
+      )}
+
       <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 16, flexWrap: 'wrap' }}>
         <span style={{ fontSize: 12.5, color: 'var(--color-neutral-300)' }}>Source du bon de livraison :</span>
         <div style={{ display: 'flex', gap: 1, padding: 1, background: 'var(--color-neutral-900)', border: '1px solid var(--color-divider)' }}>

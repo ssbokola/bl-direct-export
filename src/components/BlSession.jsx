@@ -14,6 +14,8 @@ import { scrollToRow } from '../scrollToRow.js'
 import { DecisionPanel, ErrorBanner, RowSearch, SideRail, WorkHeader } from './Workspace'
 import { WorkRow, WorkTable } from './WorkTable'
 import { ReclamationsAtDelivery, ReclamationsBanner } from './ReclamationsAtDelivery'
+import { ConfirmDialog } from './ConfirmDialog'
+import { contenuFichier } from '../utils/blGuards.js'
 import { buildSearchIndex, searchMediciel } from '../utils/matching.js'
 
 /**
@@ -24,10 +26,12 @@ import { buildSearchIndex, searchMediciel } from '../utils/matching.js'
  *
  * C'est ce qui permet à "Reprendre" de retrouver le BL exactement où
  * l'utilisateur l'a laissé : cliquer sur "Accueil" depuis le rail ne
- * démonte pas ce composant, il change juste sa vue interne. Le seul moyen
- * de perdre l'état est de VRAIMENT quitter la session — terminer l'export
- * (onFullExit) ou repartir sur l'import (onExitToImport), tous deux gérés
- * par App.jsx qui démonte alors ce composant (ou change sa `key`).
+ * démonte pas ce composant, il change juste sa vue interne (la consultation
+ * d'un BL archivé aussi). Le seul moyen de perdre l'état est de VRAIMENT
+ * quitter la session — terminer l'export (onFullExit) ou abandonner le BL
+ * (onExitToImport), toujours après confirmation (ConfirmDialog) — tous deux
+ * gérés par App.jsx qui démonte alors ce composant, et qui fait aussi avertir
+ * le navigateur avant de fermer ou recharger la page.
  */
 export default function BlSession({
   lines,
@@ -40,12 +44,19 @@ export default function BlSession({
   compare,
   onToggleCompare,
   onClearCompare,
-  onOpenArchive,
+  renderArchive,
   onExitToImport,
   onFullExit,
 }) {
   const ws = useBlWorkspace(lines)
   const [innerScreen, setInnerScreen] = useState('work')
+  // Le BL archivé consulté depuis l'accueil de la session (null : aucun).
+  const [archiveId, setArchiveId] = useState(null)
+  // Vrai tant qu'on demande « Abandonner ce BL ? ».
+  const [leaving, setLeaving] = useState(false)
+  const askLeave = useCallback(() => setLeaving(true), [])
+  // Vrai tant qu'on demande « Terminer sans le fichier ? » à l'export.
+  const [askFinish, setAskFinish] = useState(false)
   const [query, setQuery] = useState('')
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [firstRow, setFirstRow] = useState(0)
@@ -57,10 +68,10 @@ export default function BlSession({
   // chiffres (refreshKey), sans être remonté, pour garder le focus clavier.
   const [claimsOpen, setClaimsOpen] = useState(false)
   const [claimsTick, setClaimsTick] = useState(0)
-  // ⌘K coupé tant que le panneau des réclamations est ouvert (il est modal) :
-  // sinon la palette s'ouvrirait derrière lui, et un Entrée sur le bouton du
-  // bandeau à sa fermeture pourrait lancer « Import des fichiers » (session perdue).
-  usePaletteShortcut(setPaletteOpen, !claimsOpen)
+  // ⌘K n'agit que sur le plan de travail, là où la palette s'affiche : coupé
+  // sur l'accueil et l'export, et tant qu'une fenêtre modale est ouverte
+  // (réclamations, abandon du BL), sinon elle surgirait à sa fermeture.
+  usePaletteShortcut(setPaletteOpen, !claimsOpen && !leaving && innerScreen === 'work' && ws.step < 5)
   const { away, dismiss: dismissAway } = useAwayDetection(ws.step === 2)
 
   // Navigation ↑↓/Entrée sur la ligne sélectionnée, à l'étape Matching —
@@ -71,8 +82,10 @@ export default function BlSession({
     const onKey = (e) => {
       // Le panneau des réclamations (et sa fenêtre de mise en stock) est modal :
       // ses touches ne servent pas à la ligne sélectionnée du plan de travail,
-      // même si une des fenêtres oubliait d'arrêter la propagation.
-      if (claimsOpen) return
+      // même si une des fenêtres oubliait d'arrêter la propagation. Pareil pour
+      // la palette, la fenêtre d'abandon et les écrans autres que le plan de
+      // travail (accueil, BL archivé) : Entrée doit y activer leurs boutons.
+      if (claimsOpen || leaving || paletteOpen || innerScreen !== 'work') return
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
         if (e.key === 'Escape') ws.setExpanded(null)
         return
@@ -98,7 +111,7 @@ export default function BlSession({
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [ws, claimsOpen])
+  }, [ws, claimsOpen, leaving, paletteOpen, innerScreen])
 
   const fuse = useMemo(
     () => (medicielProducts?.length ? buildSearchIndex(medicielProducts) : null),
@@ -138,12 +151,18 @@ export default function BlSession({
 
   const commands = useMemo(() => {
     const line = ws.lines.find((l) => l.idx === ws.selected)
+    // Seules les étapes ouvertes sont proposées : la palette suit les mêmes
+    // verrous que les boutons, le rail et le ruban.
+    const stepCommands = [
+      { n: 2, label: 'Matching produits' },
+      { n: 3, label: 'Conversion des prix' },
+      { n: 4, label: 'Validation des prix' },
+      { n: 5, label: 'Export Médiciel' },
+    ]
+      .filter(({ n }) => ws.canOpen(n))
+      .map(({ n, label }) => ({ label, hint: `étape ${n}`, run: () => { setInnerScreen('work'); ws.go(n) } }))
     const cmds = [
-      { label: 'Import des fichiers', hint: 'revenir en arrière', run: onExitToImport },
-      { label: 'Matching produits', hint: 'étape 2', run: () => { setInnerScreen('work'); ws.go(2) } },
-      { label: 'Conversion des prix', hint: 'étape 3', run: () => { setInnerScreen('work'); ws.go(3) } },
-      { label: 'Validation des prix', hint: 'étape 4', run: () => { setInnerScreen('work'); ws.go(4) } },
-      { label: 'Export Médiciel', hint: 'étape 5', run: () => { setInnerScreen('work'); ws.go(5) } },
+      ...stepCommands,
       { label: 'Accueil', hint: 'quitter le plan de travail', run: () => setInnerScreen('home') },
       { label: 'Filtrer : lignes à vérifier', hint: 'matching', run: () => ws.setFilter('warning') },
       { label: 'Filtrer : sans correspondance', hint: 'matching', run: () => ws.setFilter('error') },
@@ -174,9 +193,11 @@ export default function BlSession({
       { label: 'Taux : −5 F', hint: 'conversion', run: () => ws.setTaux((t) => Math.max(1, (t ?? ws.tauxLast) - 5)) },
       { label: 'Coefficient : +0,02', hint: 'validation', run: () => ws.setCoefficient((c) => Math.round((c + 0.02) * 100) / 100) },
       { label: 'Coefficient : −0,02', hint: 'validation', run: () => ws.setCoefficient((c) => Math.round((c - 0.02) * 100) / 100) },
+      // En dernier, jamais sous le doigt à l'ouverture de la palette.
+      { label: 'Abandonner ce BL', hint: "retour à l'import", run: askLeave },
     )
     return cmds
-  }, [ws, onExitToImport])
+  }, [ws, askLeave])
 
   const exportRows = useMemo(
     () =>
@@ -312,64 +333,103 @@ export default function BlSession({
     [ws, blDocuments, supplierName, supplierSource],
   )
 
+  const leaveDialog = leaving && (
+    <ConfirmDialog
+      title="Abandonner ce BL ?"
+      safeLabel="Continuer ce BL"
+      dangerLabel="Abandonner"
+      onClose={() => setLeaving(false)}
+      onDanger={onExitToImport}
+    >
+      {supplierName} · {ws.lines.length} ligne{ws.lines.length > 1 ? 's' : ''}. Le travail fait sur ce BL
+      (lignes, prix, frais, taux) sera perdu et les fichiers seront à recharger.
+    </ConfirmDialog>
+  )
+
   // — L'export prend tout l'écran dès qu'on l'atteint, quel que soit l'onglet interne.
   if (ws.step === 5) {
     const excludedLines = ws.lines.filter((l) => l.status === 'excluded')
+    // Un fichier téléchargé puis corrigé (prix, ligne, frais…) ne compte plus
+    // comme téléchargé.
+    const isDownloaded = (f) => downloaded[f.id] === contenuFichier(f.rows)
+    const missingFiles = exportFiles.filter((f) => f.rows.length > 0 && !isDownloaded(f))
+    // Terminer enregistre le BL et détruit la session : plus d'export possible.
+    const finish = () => {
+      writeBlFacts(buildBlFacts())
+      onFullExit({
+        supplier: supplierName,
+        facture: combinedBlReference,
+        lignes: ws.lines.length,
+        exclues: excludedLines.length,
+        eur: ws.totals.totalEur,
+        pa: ws.totals.totalPRT,
+        pv: ws.totals.totalPV,
+        taux: ws.taux,
+        coeff: ws.coefficient,
+      })
+    }
     return (
-      <ExportScreen
-        bl={{ taux: ws.taux, coeff: ws.coefficient }}
-        rows={exportRows}
-        excluded={excludedLines}
-        recap={buildRecap()}
-        files={exportFiles.map((f) => ({
-          ...f,
-          downloaded: Boolean(downloaded[f.id]),
-          onDownload: async () => {
-            await downloadExport(f.rows, f.invoiceNumber, f.orderNumber, f.filename)
-            setDownloaded((d) => ({ ...d, [f.id]: true }))
-          },
-        }))}
-        ruptureCount={ruptureRows.length}
-        onDownloadRuptureExcel={handleDownloadRuptureExcel}
-        onDownloadRupturePdf={handleDownloadRupturePdf}
-        onBack={() => ws.go(4)}
-        onFinish={() => {
-          writeBlFacts(buildBlFacts())
-          onFullExit({
-            supplier: supplierName,
-            facture: combinedBlReference,
-            lignes: ws.lines.length,
-            exclues: excludedLines.length,
-            eur: ws.totals.totalEur,
-            pa: ws.totals.totalPRT,
-            pv: ws.totals.totalPV,
-            taux: ws.taux,
-            coeff: ws.coefficient,
-          })
-        }}
-      />
+      <>
+        <ExportScreen
+          bl={{ taux: ws.taux, coeff: ws.coefficient }}
+          rows={exportRows}
+          excluded={excludedLines}
+          recap={buildRecap()}
+          files={exportFiles.map((f) => ({
+            ...f,
+            downloaded: isDownloaded(f),
+            onDownload: async () => {
+              await downloadExport(f.rows, f.invoiceNumber, f.orderNumber, f.filename)
+              setDownloaded((d) => ({ ...d, [f.id]: contenuFichier(f.rows) }))
+            },
+          }))}
+          ruptureCount={ruptureRows.length}
+          onDownloadRuptureExcel={handleDownloadRuptureExcel}
+          onDownloadRupturePdf={handleDownloadRupturePdf}
+          onBack={() => ws.go(4)}
+          onFinish={() => (missingFiles.length ? setAskFinish(true) : finish())}
+        />
+        {askFinish && (
+          <ConfirmDialog
+            title="Terminer sans le fichier ?"
+            safeLabel="Revenir à l'export"
+            dangerLabel="Terminer quand même"
+            onClose={() => setAskFinish(false)}
+            onDanger={finish}
+          >
+            Pas encore téléchargé : {missingFiles.map((f) => f.filename).join(', ')}. Une fois le BL terminé,
+            il ne pourra plus être exporté.
+          </ConfirmDialog>
+        )}
+      </>
     )
   }
 
   if (innerScreen === 'home') {
+    const archive = archiveId ? renderArchive(archiveId, () => setArchiveId(null)) : null
     return (
-      <HomeScreen
-        current={{
-          supplier: supplierName,
-          facture: combinedBlReference,
-          lignes: ws.lines.length,
-          resolved: ws.resolved,
-          stepLabel: ws.step === 2 ? 'Matching' : ws.step === 3 ? 'Conversion' : 'Validation',
-          eur: ws.totals.totalEur,
-        }}
-        onResume={() => setInnerScreen('work')}
-        onStart={onExitToImport}
-        history={history}
-        compare={compare}
-        onToggleCompare={onToggleCompare}
-        onClearCompare={onClearCompare}
-        onOpenArchive={onOpenArchive}
-      />
+      <>
+        {archive || (
+          <HomeScreen
+            current={{
+              supplier: supplierName,
+              facture: combinedBlReference,
+              lignes: ws.lines.length,
+              resolved: ws.resolved,
+              stepLabel: ws.step === 2 ? 'Matching' : ws.step === 3 ? 'Conversion' : 'Validation',
+              eur: ws.totals.totalEur,
+            }}
+            onResume={() => setInnerScreen('work')}
+            onStart={askLeave}
+            history={history}
+            compare={compare}
+            onToggleCompare={onToggleCompare}
+            onClearCompare={onClearCompare}
+            onOpenArchive={setArchiveId}
+          />
+        )}
+        {leaveDialog}
+      </>
     )
   }
 
@@ -378,7 +438,7 @@ export default function BlSession({
       <SideRail
         ws={ws}
         onHome={() => setInnerScreen('home')}
-        onExitToImport={onExitToImport}
+        onExitToImport={askLeave}
         onOpenPalette={() => setPaletteOpen(true)}
         pending={pending}
       />
@@ -386,7 +446,7 @@ export default function BlSession({
       <div style={{ display: 'flex', flexDirection: 'column', minWidth: 0, minHeight: 0 }}>
         <WorkHeader
           ws={ws}
-          onExitToImport={onExitToImport}
+          onExitToImport={askLeave}
           ruptureCount={ruptureRows.length}
           onDownloadRuptureExcel={handleDownloadRuptureExcel}
           onDownloadRupturePdf={handleDownloadRupturePdf}
@@ -475,6 +535,7 @@ export default function BlSession({
       </div>
 
       {paletteOpen && <CommandPalette onClose={() => setPaletteOpen(false)} commands={commands} />}
+      {leaveDialog}
       {claimsOpen && (
         <ReclamationsAtDelivery
           supplierName={supplierName}

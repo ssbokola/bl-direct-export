@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import BlSession from './components/BlSession.jsx'
 import { ArchiveScreen } from './components/ExportScreen.jsx'
 import { HomeScreen } from './components/HomeScreen.jsx'
@@ -58,11 +58,29 @@ export default function App() {
     [],
   )
 
+  // Abandonner un BL (déjà confirmé par la session) : tout repart de zéro.
   const goToImport = useCallback(() => {
     setImportData(makeInitialImportData())
     setWorkData(null)
     setScreen('import')
   }, [])
+
+  // Depuis l'accueil, on revient à l'import tel qu'on l'avait laissé : les
+  // fichiers déjà lus et les corrections ne sont pas à refaire.
+  const openImport = useCallback(() => setScreen('import'), [])
+
+  // Fermer l'onglet ou recharger la page effacerait un BL lu ou en cours : le
+  // navigateur demande alors confirmation.
+  const workInProgress = workData !== null || importData.blDocuments.some((d) => d.blProducts?.length > 0)
+  useEffect(() => {
+    if (!workInProgress) return undefined
+    const warn = (e) => {
+      e.preventDefault()
+      e.returnValue = ''
+    }
+    window.addEventListener('beforeunload', warn)
+    return () => window.removeEventListener('beforeunload', warn)
+  }, [workInProgress])
 
   const beginMatching = useCallback(async () => {
     const lines = await buildWorkspaceLines(importData.blDocuments, importData.medicielProducts, importData.orderLines)
@@ -100,6 +118,33 @@ export default function App() {
     setScreen('landing')
   }, [])
 
+  // La consultation d'un BL archivé, depuis l'accueil comme depuis une session
+  // en cours (qui l'affiche elle-même, sans se démonter — voir BlSession).
+  const renderArchive = (id, onClose) => {
+    const bl = history.find((h) => h.id === id)
+    if (!bl) return null
+    const marge = bl.pv > 0 ? ((bl.pv - bl.pa) / bl.pv) * 100 : 0
+    return (
+      <ArchiveScreen
+        bl={bl}
+        filename={`FACTURE-YOP-${bl.facture || 'SANS-REF'}.xlsx`}
+        recap={[
+          { label: 'Fournisseur', value: bl.supplier },
+          { label: 'N° facture', value: bl.facture || '—' },
+          { label: 'Exporté le', value: bl.date },
+          { label: 'Lignes exportées', value: String(bl.lignes - bl.exclues) },
+          { label: 'Lignes exclues', value: String(bl.exclues) },
+          { label: 'Montant BL', value: `${bl.eur.toLocaleString('fr-FR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} €` },
+          { label: 'Total achat', value: `${fmtF(bl.pa)} F` },
+          { label: 'Total vente', value: `${fmtF(bl.pv)} F` },
+          { label: 'Marge', value: `${marge.toFixed(1)} %` },
+          { label: 'Taux · coeff', value: `${fmtF(bl.taux)} · ×${bl.coeff.toFixed(2).replace('.', ',')}` },
+        ]}
+        onClose={onClose}
+      />
+    )
+  }
+
   // Un bandeau global (voir SupabaseStatusBanner) doit rester visible quel
   // que soit l'écran affiché — d'où cette variable plutôt que les retours
   // anticipés d'avant, qui empêchaient d'envelopper le résultat dans un
@@ -108,29 +153,7 @@ export default function App() {
   let content = null
 
   if (screen === 'archive' && viewing) {
-    const bl = history.find((h) => h.id === viewing)
-    if (bl) {
-      const marge = bl.pv > 0 ? ((bl.pv - bl.pa) / bl.pv) * 100 : 0
-      content = (
-        <ArchiveScreen
-          bl={bl}
-          filename={`FACTURE-YOP-${bl.facture || 'SANS-REF'}.xlsx`}
-          recap={[
-            { label: 'Fournisseur', value: bl.supplier },
-            { label: 'N° facture', value: bl.facture || '—' },
-            { label: 'Exporté le', value: bl.date },
-            { label: 'Lignes exportées', value: String(bl.lignes - bl.exclues) },
-            { label: 'Lignes exclues', value: String(bl.exclues) },
-            { label: 'Montant BL', value: `${bl.eur.toLocaleString('fr-FR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} €` },
-            { label: 'Total achat', value: `${fmtF(bl.pa)} F` },
-            { label: 'Total vente', value: `${fmtF(bl.pv)} F` },
-            { label: 'Marge', value: `${marge.toFixed(1)} %` },
-            { label: 'Taux · coeff', value: `${fmtF(bl.taux)} · ×${bl.coeff.toFixed(2).replace('.', ',')}` },
-          ]}
-          onClose={() => { setScreen('landing'); setViewing(null) }}
-        />
-      )
-    }
+    content = renderArchive(viewing, () => { setScreen('landing'); setViewing(null) })
   }
 
   if (!content && screen === 'suppliers') {
@@ -170,7 +193,7 @@ export default function App() {
         compare={compare}
         onToggleCompare={toggleCompare}
         onClearCompare={() => setCompare([])}
-        onOpenArchive={(id) => { setViewing(id); setScreen('archive') }}
+        renderArchive={renderArchive}
         onExitToImport={goToImport}
         onFullExit={finishSession}
       />
@@ -181,8 +204,8 @@ export default function App() {
     content = (
       <HomeScreen
         current={null}
-        onResume={goToImport}
-        onStart={goToImport}
+        onResume={openImport}
+        onStart={openImport}
         history={history}
         compare={compare}
         onToggleCompare={toggleCompare}

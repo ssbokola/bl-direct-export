@@ -144,3 +144,8 @@ input[type='number']::-webkit-inner-spin-button {
     transform: none;
   }
 }
+
+/* Fond assombri derrière les fenêtres natives (abandon d’un BL). */
+dialog::backdrop {
+  background: rgba(0, 0, 0, 0.6);
+}

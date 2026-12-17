@@ -98,6 +98,9 @@ export function CommandPalette({ onClose, commands }) {
                 c.run()
               }}
               onMouseEnter={() => setIndex(i)}
+              // Au clavier (Tab), Entrée doit lancer la commande qui a le
+              // focus, pas celle restée surlignée.
+              onFocus={() => setIndex(i)}
               style={{
                 display: 'grid',
                 gridTemplateColumns: 'minmax(0,1fr) auto',

@@ -1,4 +1,5 @@
 import { GRID, STATUS, fmtEurUnit, fmtF } from '../blConstants'
+import { NumberField } from './NumberField'
 
 /**
  * La table de travail — le cœur de la refonte.
@@ -266,11 +267,10 @@ export function WorkRow({
           }}
         >
           {priced && step === 4 ? (
-            <input
-              type="number"
+            <NumberField
               step={5}
               value={Math.round(pv)}
-              onChange={(e) => onPv(parseFloat(e.target.value) || 0)}
+              onChange={onPv}
               className="num"
               style={{
                 width: '100%',

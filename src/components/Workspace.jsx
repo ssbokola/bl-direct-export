@@ -1,5 +1,6 @@
 import { FILTERS, STEPS, fmtEur, fmtEurUnit, fmtF } from '../blConstants'
 import { PrimaryButton, RuptureDownloadButtons, SecondaryButton } from './HomeScreen'
+import { NumberField } from './NumberField'
 import { CommandsButton, ShortcutKey } from '../uxAdditions.jsx'
 
 const PENDING_CAP = 6
@@ -164,7 +165,7 @@ function GhostButton({ children, onClick }) {
  * d'import (Step1Import.jsx) avant que ce plan de travail ne se monte.
  */
 export function SideRail({ ws, onHome, onExitToImport, onOpenPalette, pending, children }) {
-  const { step, maxStep } = ws
+  const { step } = ws
   const steps = [2, 3, 4, 5]
 
   return (
@@ -241,7 +242,7 @@ export function SideRail({ ws, onHome, onExitToImport, onOpenPalette, pending, c
         </button>
 
         {steps.map((n) => (
-          <RailStep key={n} n={n} step={step} maxStep={maxStep} ws={ws} onGo={() => ws.go(n)}>
+          <RailStep key={n} n={n} step={step} ws={ws} onGo={() => ws.go(n)}>
             {n === step && <StepControls n={n} ws={ws} pending={pending} />}
           </RailStep>
         ))}
@@ -265,10 +266,10 @@ export function SideRail({ ws, onHome, onExitToImport, onOpenPalette, pending, c
   )
 }
 
-function RailStep({ n, step, maxStep, ws, onGo, children }) {
+function RailStep({ n, step, ws, onGo, children }) {
   const active = n === step
   const done = n < step
-  const locked = n > maxStep
+  const locked = !active && !ws.canOpen(n)
 
   const side = railSide(n, ws)
 
@@ -331,7 +332,7 @@ function railSide(n, ws) {
   }
   if (n === 3) return { text: ws.paLive ? `${fmtF(ws.totals.totalPRT)} F` : '—', tone: grey }
   if (n === 4) return { text: ws.pvLive ? `${ws.totals.marge.toFixed(0)} %` : '—', tone: grey }
-  return { text: ws.maxStep >= 5 ? 'prêt' : '—', tone: grey }
+  return { text: ws.canOpen(5) ? 'prêt' : '—', tone: grey }
 }
 
 /** Les contrôles de l'étape active — ce que l'accordéon déplie. */
@@ -490,7 +491,13 @@ function StepControls({ n, ws, pending }) {
           label="Coefficient PA × …"
           hint="PV arrondi aux 5 F supérieurs. Surchargez une ligne en saisissant son prix."
         >
-          <NumberInput value={ws.coefficient} onChange={ws.setCoefficient} step={0.01} />
+          <NumberField
+            value={ws.coefficient}
+            onChange={ws.setCoefficient}
+            step={0.01}
+            className="num"
+            style={inputStyle}
+          />
         </Field>
         <Summary
           rows={[
@@ -620,10 +627,9 @@ function FraisPostes({ postes, onEdit, onAdd, onRemove }) {
               onChange={(e) => onEdit(i, 'label', e.target.value)}
               style={cell}
             />
-            <input
-              type="number"
+            <NumberField
               value={p.value}
-              onChange={(e) => onEdit(i, 'value', parseFloat(e.target.value) || 0)}
+              onChange={(v) => onEdit(i, 'value', v)}
               className="num"
               style={{ ...cell, textAlign: 'right' }}
             />
@@ -681,19 +687,6 @@ const inputStyle = {
   fontSize: 13,
 }
 
-function NumberInput({ value, onChange, step }) {
-  return (
-    <input
-      type="number"
-      step={step}
-      value={value}
-      onChange={(e) => onChange(parseFloat(e.target.value) || 0)}
-      className="num"
-      style={inputStyle}
-    />
-  )
-}
-
 function Summary({ rows, total, note }) {
   return (
     <div style={{ padding: '10px 12px', borderRadius: 'var(--radius-sm)', background: 'var(--color-bg)' }}>
@@ -738,34 +731,40 @@ function Summary({ rows, total, note }) {
 export function WorkHeader({ ws, onExitToImport, ruptureCount, onDownloadRuptureExcel, onDownloadRupturePdf }) {
   const steps = [2, 3, 4, 5]
 
-  const nextLabel = {
-    2: ws.remaining > 0
-      ? `${ws.remaining} ligne${ws.remaining > 1 ? 's' : ''} à traiter`
-      : ws.autoCount > 0
-        ? `Valider les ${ws.autoCount} appariements auto`
-        : 'Convertir les prix →',
-    3: ws.taux === null ? 'En attente du taux banque' : 'Valider les prix →',
-    4: "Préparer l'export →",
-  }[ws.step]
+  // Une ligne rétablie ou ajoutée après le Matching (palette) le rouvre : la
+  // suite reste fermée tant qu'elle n'est pas tranchée.
+  const toReview = ws.remaining + ws.autoCount
+  const backToMatching = ws.step > 2 && toReview > 0
+  const blocked = ws.step + 1 > ws.reachable
 
-  const disabled =
-    (ws.step === 2 && (ws.remaining > 0 || ws.autoCount > 0)) || (ws.step === 3 && ws.taux === null)
+  const nextLabel = backToMatching
+    ? `${toReview} ligne${toReview > 1 ? 's' : ''} à revoir au Matching`
+    : {
+        2: ws.remaining > 0
+          ? `${ws.remaining} ligne${ws.remaining > 1 ? 's' : ''} à traiter`
+          : ws.autoCount > 0
+            ? `Valider les ${ws.autoCount} appariements auto`
+            : 'Convertir les prix →',
+        3: blocked ? 'En attente du taux banque' : 'Valider les prix →',
+        4: ws.reachable === 3 ? 'En attente du taux banque' : blocked ? 'Coefficient à saisir' : "Préparer l'export →",
+      }[ws.step]
 
-  const prevLabel = ws.step === 2 ? 'Import' : STEPS[ws.step - 1].short
+  const disabled = blocked
 
-  const warn = (ws.step === 2 && (ws.remaining > 0 || ws.autoCount > 0)) || (ws.step === 3 && ws.taux === null)
+  const prevLabel = ws.step === 2 ? 'Import' : STEPS[Math.max(2, Math.min(ws.step - 1, ws.reachable))].short
 
-  const remainingText =
-    ws.step === 2
+  const warn = blocked
+
+  const remainingText = backToMatching
+    ? `${toReview} ligne${toReview > 1 ? 's' : ''} à revoir`
+    : ws.step === 2
       ? ws.remaining > 0
         ? `${ws.remaining} ligne${ws.remaining > 1 ? 's' : ''} restante${ws.remaining > 1 ? 's' : ''}`
         : ws.autoCount > 0
           ? `${ws.autoCount} appariement${ws.autoCount > 1 ? 's' : ''} auto à valider`
           : 'toutes les lignes tranchées'
-      : ws.step === 3
-        ? ws.taux === null
-          ? 'taux banque manquant'
-          : `${ws.priced.length} lignes retenues`
+      : ws.reachable === 3
+        ? 'taux banque manquant'
         : `${ws.priced.length} lignes retenues`
 
   return (
@@ -785,7 +784,7 @@ export function WorkHeader({ ws, onExitToImport, ruptureCount, onDownloadRupture
               onPdf={onDownloadRupturePdf}
             />
           )}
-          <SecondaryButton onClick={() => ws.prev(onExitToImport)}>← {prevLabel}</SecondaryButton>
+          <SecondaryButton onClick={() => (ws.step <= 2 ? onExitToImport() : ws.prev())}>← {prevLabel}</SecondaryButton>
           <PrimaryButton onClick={ws.next} disabled={disabled}>
             {nextLabel}
           </PrimaryButton>
@@ -798,11 +797,12 @@ export function WorkHeader({ ws, onExitToImport, ruptureCount, onDownloadRupture
             const active = n === ws.step
             const done = n < ws.step
             const side = railSide(n, ws)
+            const locked = !active && !ws.canOpen(n)
             return (
               <button
                 key={n}
                 onClick={() => ws.go(n)}
-                disabled={n > ws.maxStep}
+                disabled={locked}
                 style={{
                   display: 'flex',
                   alignItems: 'center',
@@ -816,7 +816,7 @@ export function WorkHeader({ ws, onExitToImport, ruptureCount, onDownloadRupture
                   fontFamily: 'inherit',
                   fontSize: 12,
                   whiteSpace: 'nowrap',
-                  cursor: n > ws.maxStep ? 'not-allowed' : 'pointer',
+                  cursor: locked ? 'not-allowed' : 'pointer',
                   borderRadius:
                     i === 0
                       ? 'var(--radius-md) 0 0 var(--radius-md)'

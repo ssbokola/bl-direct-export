@@ -1,6 +1,7 @@
 import { useCallback, useMemo, useState } from 'react'
 import { roundUp5 } from './blConstants'
 import { loadTaux, saveTaux, loadCoefficient, saveCoefficient, rememberMatch } from './utils/settings.js'
+import { etapeAccessible } from './utils/blGuards.js'
 
 /**
  * Toute la logique du plan de travail (étapes 2 à 5), hors rendu.
@@ -86,38 +87,37 @@ export function useBlWorkspace(initialLines) {
   // filer vers l'export sans qu'un humain l'ait au moins parcourue une fois.
   const autoCount = lines.filter((l) => l.status === 'auto' || l.status === 'seen').length
 
+  // La dernière étape ouverte maintenant (voir etapeAccessible) : toutes les
+  // lignes tranchées et relues pour quitter le Matching (pas de PA calculé sur
+  // des lignes qu'aucun humain n'a regardées), un taux banque pour quitter la
+  // Conversion (sans lui un PA n'est pas un prix), un coefficient pour exporter.
+  const reachable = etapeAccessible({ remaining, autoCount, taux, coefficient })
+
+  // Sauter à une étape (rail, ruban, palette, retour depuis l'export) : elle
+  // doit avoir été atteinte ET être encore ouverte.
+  const canOpen = useCallback((n) => n <= maxStep && n <= reachable, [maxStep, reachable])
+
   const go = useCallback((target) => {
+    if (!canOpen(target)) return
     setStep(target)
-    setMaxStep((m) => Math.max(m, target))
     setExpanded(null)
-  }, [])
+  }, [canOpen])
 
   const next = useCallback(() => {
-    // Étape 2 -> 3 : toutes les lignes tranchées, ET les auto-appariées /
-    // déjà vues relues et acceptées en bloc (voir acceptAuto) — pas de PA
-    // calculé sur une centaine de lignes qu'aucun humain n'a regardées.
-    if (step === 2 && (remaining > 0 || autoCount > 0)) return
-    // Étape 3 -> 4 : le taux banque doit être connu — sans lui un PA n'est
-    // pas un prix, juste la part de frais.
-    if (step === 3 && taux === null) return
     const target = Math.min(step + 1, 5)
+    if (target > reachable) return
     setMaxStep((m) => Math.max(m, target))
     setStep(target)
     setExpanded(null)
-  }, [step, remaining, autoCount, taux])
+  }, [step, reachable])
 
-  // Callback fourni par l'appelant : que faire quand on recule sous l'étape 2
-  // (revenir à l'écran d'import, qui n'appartient pas à ce hook).
-  const prev = useCallback((onExitToImport) => {
+  // Reculer d'une étape — ou plus, si la précédente s'est refermée entre-temps.
+  // En dessous du Matching, c'est quitter le BL : cela n'appartient pas à ce
+  // hook (voir WorkHeader et BlSession).
+  const prev = useCallback(() => {
     setExpanded(null)
-    setStep((s) => {
-      if (s <= 2) {
-        onExitToImport?.()
-        return s
-      }
-      return s - 1
-    })
-  }, [])
+    setStep((s) => Math.max(2, Math.min(s - 1, reachable)))
+  }, [reachable])
 
   /** Bascule en bloc les lignes auto-appariées ET "déjà vues" vers
    * "validated" — un geste unique et volontaire, plutôt que les laisser
@@ -301,7 +301,8 @@ export function useBlWorkspace(initialLines) {
     // état
     lines,
     step,
-    maxStep,
+    reachable,
+    canOpen,
     filter: effectiveFilter,
     selected: effectiveSelected,
     expanded,

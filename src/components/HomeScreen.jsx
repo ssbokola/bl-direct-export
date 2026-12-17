@@ -601,10 +601,11 @@ export function PrimaryButton({ children, onClick, disabled }) {
   )
 }
 
-export function SecondaryButton({ children, onClick }) {
+export function SecondaryButton({ children, onClick, disabled }) {
   return (
     <button
       onClick={onClick}
+      disabled={disabled}
       style={{
         padding: '6px 14px',
         borderRadius: 'var(--radius-md)',
@@ -613,7 +614,8 @@ export function SecondaryButton({ children, onClick }) {
         color: 'var(--color-neutral-200)',
         fontFamily: 'inherit',
         fontSize: 13,
-        cursor: 'pointer',
+        cursor: disabled ? 'not-allowed' : 'pointer',
+        opacity: disabled ? 0.45 : 1,
         whiteSpace: 'nowrap',
       }}
     >

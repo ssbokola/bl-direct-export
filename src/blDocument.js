@@ -5,3 +5,11 @@
 export function makeEmptyDocument(id) {
   return { id, pdfFile: null, blProducts: [], invoiceNumber: '', orderNumber: '', blNumber: '', supplierName: '', printedTotalHt: null }
 }
+
+// L’identifiant d’un BL ajouté : jamais un identifiant déjà servi, même après
+// un retrait ou un aller-retour par l’accueil (qui remonte l’écran d’import).
+let lastId = 1
+export function nextDocumentId(documents) {
+  lastId = Math.max(lastId, ...documents.map((d) => d.id)) + 1
+  return lastId
+}
