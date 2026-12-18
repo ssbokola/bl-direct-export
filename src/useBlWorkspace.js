@@ -1,7 +1,7 @@
 import { useCallback, useMemo, useState } from 'react'
 import { roundUp5 } from './blConstants'
 import { loadTaux, saveTaux, loadCoefficient, saveCoefficient, rememberMatch } from './utils/settings.js'
-import { etapeAccessible } from './utils/blGuards.js'
+import { compterLignes, etapeAccessible } from './utils/blGuards.js'
 
 /**
  * Toute la logique du plan de travail (étapes 2 à 5), hors rendu.
@@ -79,13 +79,13 @@ export function useBlWorkspace(initialLines) {
   // pour le jour où ocrEngine.js exposera un vrai score par ligne.
   const hasReview = false
 
-  const resolved = lines.filter((l) => l.med || l.status === 'excluded').length
-  const remaining = lines.length - resolved
-  // 'seen' compte ici avec 'auto' : une correspondance "déjà vue" vient de la
+  // 'seen' compte avec 'auto' : une correspondance "déjà vue" vient de la
   // mémoire d'équipe partagée (Supabase, écriture ouverte sans authentification —
   // voir settings.js), donc une entrée erronée ou empoisonnée ne doit jamais
   // filer vers l'export sans qu'un humain l'ait au moins parcourue une fois.
-  const autoCount = lines.filter((l) => l.status === 'auto' || l.status === 'seen').length
+  // Une ligne « À vérifier » reste à traiter jusqu'à confirmation (voir
+  // compterLignes).
+  const { resolved, remaining, autoCount } = useMemo(() => compterLignes(lines), [lines])
 
   // La dernière étape ouverte maintenant (voir etapeAccessible) : toutes les
   // lignes tranchées et relues pour quitter le Matching (pas de PA calculé sur

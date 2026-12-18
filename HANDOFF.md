@@ -383,7 +383,8 @@ Nouvel écran (bouton sur l'accueil, `OrderEstimate.jsx`, écran `estimate` d'`A
 - **Export** : un prix à 0 F bloque tant que la case n'est pas cochée ; « Traiter un autre BL » demande confirmation s'il reste un fichier non téléchargé ou modifié depuis son téléchargement.
 - **Champs nombre** (`NumberField`) : « 1.6 » tapé au point donnait 6.
 - **Piège** : l'écran d'import est remonté en gardant ses données. Tout ce qui doit survivre va dans `importData` (documents), pas dans l'état d'un composant ; les identifiants de BL viennent de `nextDocumentId`, jamais d'un compteur local.
-- **Pas fait, à décider** : les lignes « À vérifier » non confirmées n'empêchent pas d'exporter (une proposition douteuse peut partir telle quelle). Aussi : sur un navigateur réglé en anglais, « 1,6 » donne 16 ; un 0 F exporté en cochant la case devient le « dernier prix connu » du produit.
+- **Lignes « À vérifier » (18/12/2026, décision du titulaire)** : une ligne dont le produit est seulement proposé reste « à traiter » (`compterLignes`) tant qu'elle n'est pas confirmée, remplacée ou exclue ; la Conversion et la suite restent fermées. Avant, une proposition douteuse (un vaccin proposé sous le nom d'un autre produit) partait à l'export sans que personne l'ait regardée. Conséquence : la progression de l'accueil (« lignes traitées ») ne compte plus ces lignes.
+- **Pas fait** : sur un navigateur réglé en anglais, « 1,6 » donne 16 ; un 0 F exporté en cochant la case devient le « dernier prix connu » du produit.
 
 ---
 

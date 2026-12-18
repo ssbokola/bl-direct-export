@@ -1,6 +1,37 @@
 import { describe, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { contenuFichier, etapeAccessible, lignesSansPrix } from './blGuards.js'
+import { compterLignes, contenuFichier, etapeAccessible, lignesSansPrix } from './blGuards.js'
+
+describe('compterLignes', () => {
+  const l = (status, med = 'PRODUIT') => ({ status, med })
+
+  test('une ligne décidée par une personne est traitée', () => {
+    for (const status of ['manual', 'validated']) {
+      assert.deepEqual(compterLignes([l(status)]), { resolved: 1, remaining: 0, autoCount: 0 }, status)
+    }
+  })
+
+  test('une ligne exclue est traitée', () => {
+    assert.deepEqual(compterLignes([l('excluded', null)]), { resolved: 1, remaining: 0, autoCount: 0 })
+  })
+
+  test('une ligne « À vérifier » reste à traiter, même avec un produit proposé', () => {
+    assert.deepEqual(compterLignes([l('warning')]), { resolved: 0, remaining: 1, autoCount: 0 })
+  })
+
+  test('une ligne sans correspondance reste à traiter', () => {
+    assert.deepEqual(compterLignes([l('error', null)]), { resolved: 0, remaining: 1, autoCount: 0 })
+  })
+
+  test('un appariement auto ou déjà vu est apparié mais attend d’être relu', () => {
+    assert.deepEqual(compterLignes([l('auto'), l('seen')]), { resolved: 2, remaining: 0, autoCount: 2 })
+  })
+
+  test('un BL mêlé : chaque ligne compte une fois', () => {
+    const lignes = [l('manual'), l('warning'), l('error', null), l('auto'), l('excluded', null)]
+    assert.deepEqual(compterLignes(lignes), { resolved: 3, remaining: 2, autoCount: 1 })
+  })
+})
 
 const pret = { remaining: 0, autoCount: 0, taux: 682, coefficient: 1.53 }
 
